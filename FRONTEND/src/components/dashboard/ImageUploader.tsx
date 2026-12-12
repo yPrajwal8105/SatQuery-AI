@@ -6,7 +6,6 @@ import {
   Image as ImageIcon, 
   Radio, 
   CheckCircle2, 
-  Calendar, 
   Maximize2, 
   Trash2, 
   Info,
@@ -16,6 +15,9 @@ import {
 } from 'lucide-react';
 import { ImageAnalysisMode, UploadedImageMeta } from '../../types';
 import { SatQueryApiService } from '../../services/apiService';
+
+const formatDimensions = (width?: number | null, height?: number | null): string =>
+  width && height ? `${width.toLocaleString()} × ${height.toLocaleString()} px` : 'Unavailable';
 
 interface ImageUploaderProps {
   mode: ImageAnalysisMode;
@@ -79,9 +81,9 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
         id: `custom-img-${Date.now()}-${i}`,
         name: file.name,
         format: formatLabel,
-        dimensions: '2048 × 2048 px',
+        dimensions: 'Reading dimensions...',
         modality: isSar ? 'Radar' : 'Optical',
-        acquisitionDate: new Date().toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' }),
+        acquisitionDate: 'Not recorded',
         sizeMb: Number((file.size / (1024 * 1024)).toFixed(1)) || 16.4,
         validationStatus: isSar ? 'Valid Radar Image' : 'Valid Satellite GeoTIFF',
         previewVisual: isSar
@@ -96,6 +98,9 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
       SatQueryApiService.uploadFile(file).then(res => {
         if (res) {
           newImage.serverPath = res.filename;
+          newImage.dimensions = formatDimensions(res.width, res.height);
+          newImage.acquisitionDate = res.acquisition_datetime || 'Not recorded';
+          newImage.hasGeoreferencing = res.has_georeferencing ?? undefined;
           if (res.preview_url) {
             newImage.previewUrl = res.preview_url;
             newImage.previewVisual = `url("${res.preview_url}") center/cover no-repeat`;
@@ -103,6 +108,9 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
           if (onUpdateImage) {
             onUpdateImage(newImage.id, {
               serverPath: res.filename,
+              dimensions: newImage.dimensions,
+              acquisitionDate: newImage.acquisitionDate,
+              hasGeoreferencing: newImage.hasGeoreferencing,
               previewUrl: res.preview_url || undefined,
               previewVisual: res.preview_url ? `url("${res.preview_url}") center/cover no-repeat` : newImage.previewVisual
             });
@@ -111,6 +119,9 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
         setIsUploading(false);
       }).catch((err) => {
         setIsUploading(false);
+        if (onUpdateImage) {
+          onUpdateImage(newImage.id, { dimensions: 'Unavailable' });
+        }
         if (err?.message) {
           setErrorMessage(`Upload error: ${err.message}`);
         }
@@ -130,9 +141,9 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
       id: `srv-${Date.now()}-${sample.id}`,
       name: sample.name,
       format: isTiff ? 'GeoTIFF' : 'PNG',
-      dimensions: '512 × 512 px',
+      dimensions: formatDimensions(sample.width, sample.height),
       modality: isSar ? 'SAR VV/VH' : 'Optical BOA',
-      acquisitionDate: 'Calibrated Scene',
+      acquisitionDate: 'Not recorded',
       sizeMb: Number((sample.size_bytes / (1024 * 1024)).toFixed(1)) || 1.2,
       validationStatus: isSar ? 'Valid SAR C-Band' : 'Valid GeoTIFF',
       previewVisual: isSar
@@ -288,8 +299,19 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
                         <strong className="text-slate-700">{img.modality}</strong>
                       </div>
                       <div>
-                        <span>Date: </span>
-                        <strong className="text-slate-700">{img.acquisitionDate}</strong>
+                        <span>Capture date: </span>
+                        {onUpdateImage ? (
+                          <input
+                            type="text"
+                            aria-label={`Capture date for ${img.name}`}
+                            value={img.acquisitionDate === 'Not recorded' ? '' : img.acquisitionDate}
+                            placeholder="Optional date"
+                            onChange={(e) => onUpdateImage(img.id, { acquisitionDate: e.target.value || 'Not recorded' })}
+                            className="inline-block w-24 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-blue-400"
+                          />
+                        ) : (
+                          <strong className="text-slate-700">{img.acquisitionDate}</strong>
+                        )}
                       </div>
                       <div>
                         <span>Size: </span>
@@ -305,7 +327,13 @@ export const ImageUploader: React.FC<ImageUploaderProps> = ({
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>{img.validationStatus}</span>
                   </span>
-                  <span className="text-slate-400">Location Verified</span>
+                  <span className="text-slate-400">
+                    {img.hasGeoreferencing === true
+                      ? 'Map reference available'
+                      : img.hasGeoreferencing === false
+                        ? 'No map reference'
+                        : 'Map reference not checked'}
+                  </span>
                 </div>
               </div>
             ))}

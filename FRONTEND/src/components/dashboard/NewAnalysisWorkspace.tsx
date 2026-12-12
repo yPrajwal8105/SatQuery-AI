@@ -84,7 +84,7 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
     { id: '4', title: 'Model ready', detail: mode === 'bi-temporal' ? 'Change Detection Model' : mode === 'optical-sar' ? 'Radar & Optical Model' : 'High-Accuracy Detection Model', status: 'completed' },
     { id: '5', title: 'Running analysis...', detail: 'Running AI analysis on satellite imagery', status: 'running' },
     { id: '6', title: 'Finding visual highlights', detail: 'Highlighting detected areas and differences', status: 'pending' },
-    { id: '7', title: 'Preparing response', detail: 'Calculating confidence and generating final summary', status: 'pending' }
+    { id: '7', title: 'Preparing response', detail: 'Checking analysis reliability and preparing the explanation', status: 'pending' }
   ];
 
   // When scenario changes
@@ -139,6 +139,8 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
         file: primaryFile,
         secondaryImagePath: secondaryServerPath,
         secondaryFile: secondaryFile,
+        primaryTimestamp: images[0]?.acquisitionDate,
+        secondaryTimestamp: images[1]?.acquisitionDate,
         confidenceThreshold: 0.45,
         enablePhysicsVerification: true
       });
@@ -150,7 +152,65 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
         const stats = realApiResult.statistics;
         const audit = realApiResult.audit_trace;
         const urls = realApiResult.urls;
-        const rightVisual = urls?.overlay_url || urls?.mask_url || urls?.heatmap_url || undefined;
+        const hasTrainedWeights = stats.specialist_metadata?.weights_loaded === true;
+        const isRgbOnly = String(stats.sensor_info || '').toUpperCase() === 'STANDARD_RGB';
+        const isChangeComparison = realApiResult.task_type === 'change_detection'
+          || stats.specialist_metadata?.change_comparison_requested === true;
+        const comparisonAvailable = !isChangeComparison
+          || stats.specialist_metadata?.comparison_available === true;
+        const rightVisual = isChangeComparison && !comparisonAvailable
+          ? undefined
+          : urls?.overlay_url || urls?.mask_url || urls?.heatmap_url || undefined;
+        const alignmentMethod = stats.specialist_metadata?.comparison_alignment?.method;
+        const reliabilityMeta = stats.specialist_metadata?.reliability_assessment;
+        const isAdjacentTiles = stats.specialist_metadata?.tile_adjacency?.adjacent === true
+          || reliabilityMeta?.adjacent_tiles === true;
+        const alignmentLabel = !comparisonAvailable
+          ? (isAdjacentTiles ? 'Neighboring tiles (not the same place)' : 'Not established')
+          : alignmentMethod === 'shared_georeferenced_grid'
+            ? 'Shared map grid'
+            : alignmentMethod === 'geospatial_reprojection'
+              ? 'Map-aligned'
+              : alignmentMethod === 'feature_based_affine'
+                ? 'Visual match only'
+                : 'Not recorded';
+        const appearanceTotals = stats.specialist_metadata?.image_appearance_summaries || [];
+        const mappedBoxes = (realApiResult.bounding_boxes && realApiResult.bounding_boxes.length > 0
+          ? realApiResult.bounding_boxes
+          : stats.bounding_boxes) as AnalysisResultData['evidence']['boundingBoxes'];
+        const hasGroundScale = isChangeComparison
+          ? stats.specialist_metadata?.comparison_ground_scale_available === true
+          : stats.specialist_metadata?.georeferencing_available === true;
+        const isCandidateResult = !hasTrainedWeights || audit.verdict === 'REJECTED';
+        const categoryLabels: Record<string, string> = {
+          urban: 'Possible built-up pattern',
+          cropland: 'Possible vegetation pattern',
+          dense_forest: 'Possible dense vegetation pattern',
+          shrubland: 'Possible sparse vegetation pattern',
+          water: 'Possible water-like pattern',
+          barren: 'Possible bare-land pattern',
+          open_water: 'Possible water-like radar pattern',
+          urban_double_bounce: 'Possible built-up radar pattern',
+          forest: 'Possible vegetation-like radar pattern'
+        };
+        const queryLower = query.toLowerCase();
+        const categoryFocus = [
+          { terms: ['water', 'flood', 'lake', 'river', 'reservoir', 'wetland'], categories: ['water', 'open_water'] },
+          { terms: ['vegetation', 'crop', 'forest', 'tree', 'agriculture', 'plant'], categories: ['cropland', 'dense_forest', 'shrubland', 'forest'] },
+          { terms: ['urban', 'built', 'building', 'settlement', 'infrastructure'], categories: ['urban', 'urban_double_bounce'] },
+          { terms: ['bare land', 'barren', 'soil', 'sand'], categories: ['barren'] }
+        ].find(group => group.terms.some(term => queryLower.includes(term)));
+        const categoryStats = isRgbOnly || isChangeComparison ? [] : Object.entries(stats.specialist_metadata?.class_distribution || {})
+          .map(([category, value]) => ({ category, value: Number(value) }))
+          .filter(item => Number.isFinite(item.value) && item.value > 0)
+          .filter(item => !categoryFocus || categoryFocus.categories.includes(item.category))
+          .sort((a, b) => b.value - a.value)
+          .slice(0, 2)
+          .map(item => ({
+            label: categoryLabels[item.category] || `Possible ${item.category.replace(/_/g, ' ')} pattern`,
+            value: `~${item.value.toFixed(1)}%`,
+            ratio: item.value
+          }));
 
         const newResultData: AnalysisResultData = {
           id: `AN-${audit.trace_id?.slice(0, 8) || Date.now().toString().slice(-4)}`,
@@ -159,42 +219,154 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
           taskType: (realApiResult.task_type as any) || 'grounding',
           mode,
           answer: realApiResult.summary_text,
-          confidence: Math.round((stats.mean_probability || 0.85) * 100),
-          confidenceLevel: stats.mean_probability >= 0.7 ? 'High' : 'Medium',
+          confidence: hasTrainedWeights ? Math.round((stats.mean_probability || 0) * 100) : 0,
+          confidenceLevel: !hasTrainedWeights
+            ? 'Preliminary'
+            : stats.mean_probability >= 0.7 ? 'High' : 'Medium',
           timestamp: audit.timestamp || new Date().toISOString(),
-          modelsUsed: [audit.specialist_model],
+          modelsUsed: hasTrainedWeights
+            ? [audit.specialist_model, audit.controller_model]
+            : isChangeComparison && !comparisonAvailable
+              ? ['Image alignment checks', audit.controller_model]
+              : ['Spectral band rules (no trained specialist weights)', audit.controller_model],
           executionSummary: {
             task: realApiResult.task_type,
-            inputSummary: `Analysis of ${images[0]?.name || 'Satellite Scene'} (${stats.detected_pixel_count.toLocaleString()} pixels delineated)`,
-            selectedTools: ['Radiometric Calibration', audit.specialist_model, 'Physics Index Verifier', 'GeoJSON Vectorizer'],
-            pipeline: ['Ingestion', 'Radiometric Calibration', 'Specialist Neural Inference', 'Physics Sanity Verification', 'Report Synthesis'],
+            inputSummary: isChangeComparison && !comparisonAvailable
+              ? (isAdjacentTiles
+                ? 'Two satellite images received; they join as neighboring tiles, so a same-place change map was not run.'
+                : 'Two satellite images received; change analysis was not run because their alignment could not be established.')
+              : `Analysis of ${images[0]?.name || 'Satellite Scene'} (${stats.detected_pixel_count.toLocaleString()} pixels delineated)`,
+            selectedTools: [
+              ...(isChangeComparison && !comparisonAvailable
+                ? ['Image alignment validation']
+                : ['Radiometric Calibration', hasTrainedWeights ? audit.specialist_model : 'Spectral band rules']),
+              audit.controller_model,
+              ...(isChangeComparison && !comparisonAvailable
+                ? []
+                : ['Physics Index Verifier', 'GeoJSON Vectorizer'])
+            ],
+            pipeline: [
+              'Ingestion',
+              ...(isChangeComparison && !comparisonAvailable
+                ? ['CRS/grid inspection', 'Feature-based alignment attempt; comparison declined']
+                : [
+                    'Radiometric Calibration',
+                    hasTrainedWeights ? 'Trained specialist inference' : 'Preliminary spectral band rules',
+                    'Physics Sanity Verification'
+                  ]),
+              `Report generation (${audit.controller_model})`
+            ],
             latencyMs: Math.round(audit.execution_time_ms) || 68,
             status: 'Completed',
-            details: `Physics Grounding Verdict: ${audit.verdict}`
+            details: hasTrainedWeights
+              ? `Physics Grounding Verdict: ${audit.verdict}`
+              : 'Preliminary spectral estimate; physics checks do not verify target identity.'
           },
           evidence: {
             type: (realApiResult.task_type as any) || 'grounding',
+            comparisonAvailable: isChangeComparison ? comparisonAvailable : undefined,
+            comparisonStatus: isChangeComparison
+              ? stats.specialist_metadata?.comparison_limitation
+                || stats.specialist_metadata?.comparison_alignment?.reason
+                || 'Images aligned for comparison.'
+              : undefined,
+            comparisonMethod: isChangeComparison
+              ? stats.specialist_metadata?.comparison_alignment?.method
+              : undefined,
+            mosaic: urls?.mosaic_url ? {
+              visual: urls.mosaic_url,
+              label: 'Stitched neighboring tiles',
+              legend: 'The dashed seam is where the two tiles join. This is a mosaic of adjacent ground, not a before-and-after overlay.'
+            } : undefined,
+            reliability: reliabilityMeta ? {
+              level: reliabilityMeta.level,
+              label: reliabilityMeta.label,
+              spatialAligned: reliabilityMeta.spatial_aligned,
+              adjacentTiles: reliabilityMeta.adjacent_tiles,
+              classificationReliable: reliabilityMeta.classification_reliable,
+              checks: reliabilityMeta.checks
+            } : undefined,
+            comparisonRegions: stats.specialist_metadata?.comparison_regions as AnalysisResultData['evidence']['comparisonRegions'],
+            changeInsights: stats.specialist_metadata?.change_insights as AnalysisResultData['evidence']['changeInsights'],
+            vlmVisualUnderstanding: stats.specialist_metadata?.vlm_visual_understanding as AnalysisResultData['evidence']['vlmVisualUnderstanding'],
+            appearanceComparison: appearanceTotals.length >= 2 ? {
+              image1: {
+                dark_green: appearanceTotals[0]?.totals?.dark_green_percentage,
+                bright_green: appearanceTotals[0]?.totals?.bright_green_percentage,
+                tan_brown: appearanceTotals[0]?.totals?.tan_brown_percentage
+              },
+              image2: {
+                dark_green: appearanceTotals[1]?.totals?.dark_green_percentage,
+                bright_green: appearanceTotals[1]?.totals?.bright_green_percentage,
+                tan_brown: appearanceTotals[1]?.totals?.tan_brown_percentage
+              },
+              classificationReliable: reliabilityMeta?.classification_reliable === true
+            } : undefined,
             imageA: {
-              visual: realApiResult.primary_preview_url || images[0]?.previewUrl || activeScenario.result.evidence.imageA?.visual || 'linear-gradient(135deg, #1e293b, #334155)',
-              label: images[0]?.name || 'Primary Input Raster'
+              visual: realApiResult.primary_preview_url || images[0]?.previewUrl
+                || (isChangeComparison ? 'linear-gradient(135deg, #1e293b, #334155)' : activeScenario.result.evidence.imageA?.visual)
+                || 'linear-gradient(135deg, #1e293b, #334155)',
+              label: images[0]?.name || 'Primary Input Raster',
+              date: stats.specialist_metadata?.acquisition_dates?.[0]
+                || (images[0]?.acquisitionDate !== 'Not recorded' ? images[0]?.acquisitionDate : undefined)
             },
             imageB: (images.length > 1 || realApiResult.secondary_preview_url) ? {
-              visual: realApiResult.secondary_preview_url || images[1]?.previewUrl || activeScenario.result.evidence.imageB?.visual || 'linear-gradient(135deg, #020617, #1e293b)',
-              label: images[1]?.name || 'Secondary Raster (T2 / SAR)'
+              visual: realApiResult.secondary_preview_url || images[1]?.previewUrl
+                || (isChangeComparison ? 'linear-gradient(135deg, #020617, #1e293b)' : activeScenario.result.evidence.imageB?.visual)
+                || 'linear-gradient(135deg, #020617, #1e293b)',
+              label: images[1]?.name || 'Secondary Raster (T2 / SAR)',
+              date: stats.specialist_metadata?.acquisition_dates?.[1]
+                || (images[1]?.acquisitionDate !== 'Not recorded' ? images[1]?.acquisitionDate : undefined)
             } : activeScenario.result.evidence.imageB,
             changeMap: rightVisual ? {
               visual: rightVisual,
-              label: urls?.overlay_url ? `Actual Neural Detection Overlay (${stats.area_hectares.toFixed(1)} ha)` : 'AI Evidence Mask'
-            } : (activeScenario.result.evidence.changeMap || {
+              label: urls?.overlay_url
+                ? `${hasTrainedWeights ? 'Specialist' : 'Preliminary band-rule'} overlay${hasGroundScale ? ` (${stats.area_hectares.toFixed(1)} ha)` : ''}`
+                : 'AI Evidence Mask'
+            } : isChangeComparison && !comparisonAvailable
+              ? undefined
+              : (activeScenario.result.evidence.changeMap || {
               visual: realApiResult.primary_preview_url || images[0]?.previewUrl || '',
               label: 'AI Evidence Mask & Delineation'
             }),
-            boundingBoxes: (realApiResult.bounding_boxes && realApiResult.bounding_boxes.length > 0) ? realApiResult.bounding_boxes as any : stats.bounding_boxes as any,
+            heatmap: isChangeComparison && comparisonAvailable && urls?.heatmap_url ? {
+              visual: urls.heatmap_url,
+              label: 'Candidate difference heatmap',
+              legend: hasTrainedWeights
+                ? 'Model score; not certainty'
+                : 'Preliminary image-value difference signal; not model confidence'
+            } : undefined,
+            boundingBoxes: mappedBoxes,
             stats: [
-              { label: 'Surface Extent', value: `${stats.area_hectares.toFixed(2)} ha` },
-              { label: 'Pixel Count', value: `${stats.detected_pixel_count.toLocaleString()} px` },
-              { label: 'Coverage', value: `${stats.coverage_percentage.toFixed(1)}%` },
-              { label: 'Physics Verdict', value: audit.verdict }
+              ...(hasGroundScale && comparisonAvailable ? [{
+                label: isCandidateResult ? 'Candidate Area' : 'Estimated Area',
+                value: `~${stats.area_hectares.toFixed(1)} ha`
+              }] : []),
+              ...(comparisonAvailable ? [{
+                label: isChangeComparison && isRgbOnly
+                  ? 'Pixels with color differences'
+                  : isCandidateResult ? 'Candidate Coverage' : 'Image Coverage',
+                value: `~${stats.coverage_percentage.toFixed(1)}%`,
+                ratio: stats.coverage_percentage
+              }] : []),
+              ...categoryStats,
+              ...(isChangeComparison ? [{
+                label: 'Image alignment',
+                value: alignmentLabel
+              }] : []),
+              {
+                label: isChangeComparison
+                  ? 'Analysis reliability'
+                  : 'Signal Checks',
+                value: reliabilityMeta?.label
+                  || (isChangeComparison && !comparisonAvailable
+                    ? (isAdjacentTiles ? 'Neighboring tiles — not temporal change' : 'Not run — images not aligned')
+                    : hasTrainedWeights
+                      ? isChangeComparison ? 'Model-assisted candidate result' : audit.verdict
+                      : isChangeComparison
+                        ? 'Preliminary; land cover not classified'
+                      : 'Do not confirm land cover')
+              }
             ]
           },
           artifacts: realApiResult.artifacts as any,
@@ -211,6 +383,7 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
             date: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
             task: newResultData.task,
             confidence: newResultData.confidence,
+            confidenceLevel: newResultData.confidenceLevel,
             answer: newResultData.answer,
             modelsUsed: newResultData.modelsUsed,
             executionTime: `${newResultData.executionSummary.latencyMs} ms`,
@@ -256,6 +429,7 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
       date: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
       task: currentResult.task,
       confidence: currentResult.confidence,
+      confidenceLevel: currentResult.confidenceLevel,
       answer: currentResult.answer,
       modelsUsed: currentResult.modelsUsed,
       executionTime: `${currentResult.executionSummary.latencyMs} ms`,
@@ -284,6 +458,7 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
         date: new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC',
         task: currentResult.task,
         confidence: currentResult.confidence,
+        confidenceLevel: currentResult.confidenceLevel,
         answer: currentResult.answer,
         modelsUsed: currentResult.modelsUsed,
         executionTime: `${currentResult.executionSummary.latencyMs} ms`,
@@ -303,19 +478,20 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
 
   const renderFormattedAnswer = (text: string) => {
     if (!text) return null;
-    const lines = text.split('\n');
-    return (
+    const renderLines = (section: string) => (
       <div className="space-y-2">
-        {lines.map((line, lIdx) => {
+        {section.split('\n').map((line, lIdx) => {
           if (!line.trim()) return <div key={lIdx} className="h-1.5" />;
-          const parts = line.split(/(\*\*.*?\*\*)/g);
-          const isHeader = line.startsWith('🎯') || line.startsWith('🛰️') || line.startsWith('• Direct Answer:');
+          const isMarkdownHeading = /^#{1,3}\s/.test(line);
+          const displayLine = line.replace(/^#{1,3}\s/, '').replace(/^- /, '• ');
+          const parts = displayLine.split(/(\*\*.*?\*\*)/g);
+          const isHeader = isMarkdownHeading || line.startsWith('🎯') || line.startsWith('🛰️') || line.startsWith('• Direct Answer:');
           return (
             <div
               key={lIdx}
               className={`leading-relaxed text-sm sm:text-base ${
                 isHeader
-                  ? 'font-bold text-slate-900'
+                  ? `${line.startsWith('# ') ? 'text-lg' : 'text-base'} font-bold text-slate-900`
                   : 'text-slate-700'
               }`}
             >
@@ -332,6 +508,26 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
             </div>
           );
         })}
+      </div>
+    );
+    const technicalSection = text.match(/(?:^|\n)## Technical Details\s*\n/);
+    if (!technicalSection || technicalSection.index === undefined) {
+      return renderLines(text);
+    }
+
+    const mainReport = text.slice(0, technicalSection.index);
+    const technicalDetails = text.slice(technicalSection.index + technicalSection[0].length);
+    return (
+      <div className="space-y-4">
+        {renderLines(mainReport)}
+        <details className="rounded-xl border border-slate-200 bg-white">
+          <summary className="cursor-pointer px-4 py-3 text-sm font-bold text-slate-700">
+            Technical Details
+          </summary>
+          <div className="border-t border-slate-200 px-4 py-3">
+            {renderLines(technicalDetails)}
+          </div>
+        </details>
       </div>
     );
   };
@@ -430,9 +626,21 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
 
               {/* Confidence Badge */}
               <div className="flex items-center gap-2">
-                <span className="px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-1.5">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>{currentResult.confidence}% — {currentResult.confidenceLevel} confidence</span>
+                <span className={`px-3 py-1 rounded-full border text-xs font-bold flex items-center gap-1.5 ${
+                  currentResult.confidenceLevel === 'Preliminary'
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                }`}>
+                  {currentResult.confidenceLevel === 'Preliminary' ? (
+                    <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  )}
+                  <span>
+                    {currentResult.confidenceLevel === 'Preliminary'
+                      ? 'Preliminary estimate — trained weights unavailable'
+                      : `${currentResult.confidence}% model score — not a certainty`}
+                  </span>
                 </span>
               </div>
             </div>
@@ -497,6 +705,7 @@ export const NewAnalysisWorkspace: React.FC<NewAnalysisWorkspaceProps> = ({
           <ExecutionSummary
             summary={currentResult.executionSummary}
             confidence={currentResult.confidence}
+            confidenceLevel={currentResult.confidenceLevel}
           />
         </div>
       )}

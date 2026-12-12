@@ -12,8 +12,10 @@ import shutil
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
+import urllib.error
 
 from flask import Flask, jsonify, request, send_from_directory
+import rasterio
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
 
@@ -79,6 +81,46 @@ def allowed_file(filename: str) -> bool:
     return Path(filename).suffix.lower() in ALLOWED_EXTENSIONS
 
 
+def read_raster_dimensions(file_path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        with rasterio.open(file_path) as source:
+            return source.width, source.height
+    except rasterio.errors.RasterioIOError as exc:
+        app.logger.warning("Could not read raster dimensions for %s: %s", file_path.name, exc)
+        return None
+
+
+def read_raster_metadata(file_path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        with rasterio.open(file_path) as source:
+            tags = {str(key).upper(): value for key, value in source.tags().items()}
+            acquisition_datetime = next(
+                (
+                    tags[key]
+                    for key in (
+                        "ACQUISITION_DATE",
+                        "DATE_ACQUIRED",
+                        "SENSING_TIME",
+                        "TIFFTAG_DATETIME",
+                        "DATETIME",
+                    )
+                    if tags.get(key)
+                ),
+                None,
+            )
+            has_georeferencing = (
+                source.crs is not None
+                and tuple(source.transform)[:6] != (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            )
+            return {
+                "has_georeferencing": has_georeferencing,
+                "acquisition_datetime": acquisition_datetime,
+            }
+    except rasterio.errors.RasterioIOError as exc:
+        app.logger.warning("Could not read raster metadata for %s: %s", file_path.name, exc)
+        return None
+
+
 def ensure_preview_png(file_path: Path) -> Optional[str]:
     """
     Ensures a browser-renderable PNG preview exists for an input raster (including multi-band GeoTIFF).
@@ -110,7 +152,7 @@ def ensure_preview_png(file_path: Path) -> Optional[str]:
             from PIL import Image
             import numpy as np
 
-            d = geotiff_loader.load(file_path)
+            d = engine.loader.load(file_path)
             arr = d.array  # shape (C, H, W)
             c, h, w = arr.shape
 
@@ -328,6 +370,8 @@ def upload_file():
 
     file.save(target_path)
     preview_url = ensure_preview_png(target_path)
+    dimensions = read_raster_dimensions(target_path)
+    metadata = read_raster_metadata(target_path)
 
     return jsonify({
         "message": "File uploaded successfully",
@@ -335,6 +379,10 @@ def upload_file():
         "original_name": file.filename,
         "file_path": str(target_path),
         "file_size_bytes": target_path.stat().st_size,
+        "width": dimensions[0] if dimensions else None,
+        "height": dimensions[1] if dimensions else None,
+        "has_georeferencing": metadata.get("has_georeferencing") if metadata else None,
+        "acquisition_datetime": metadata.get("acquisition_datetime") if metadata else None,
         "url": f"/api/inputs/uploads/{saved_filename}",
         "preview_url": preview_url,
     })
@@ -351,6 +399,12 @@ def analyze_query():
     query_text = data.get("query_text")
     image_path_str = data.get("image_path")
     secondary_path_str = data.get("secondary_image_path")
+    primary_timestamp = str(data.get("primary_timestamp") or "").strip() or None
+    secondary_timestamp = str(data.get("secondary_timestamp") or "").strip() or None
+    if primary_timestamp and primary_timestamp.lower() == "not recorded":
+        primary_timestamp = None
+    if secondary_timestamp and secondary_timestamp.lower() == "not recorded":
+        secondary_timestamp = None
     confidence = float(data.get("confidence_threshold", 0.45))
     enable_physics = bool(data.get("enable_physics_verification", True))
 
@@ -440,8 +494,12 @@ def analyze_query():
             if matches:
                 secondary_path = matches[0]
 
-    # Auto-detect if secondary image is required by query intent
-    if not secondary_path and query_text:
+    # Auto-detect if secondary image is needed ONLY when using the bundled sample scene
+    if not secondary_path and query_text and (
+        not image_path_str
+        or "godavari" in primary_path.name.lower()
+        or primary_path.parent == SAMPLES_DIR
+    ):
         q_low = query_text.lower()
         if any(k in q_low for k in ["optical and sar", "sar and optical", "cross-modal", "fuse", "fusion", "s1 and s2"]):
             secondary_path = SAMPLES_DIR / "sentinel1_godavari_sar.tif"
@@ -450,8 +508,12 @@ def analyze_query():
 
     req = QueryRequest(
         query_text=query_text,
-        primary_raster=RasterInput(path=str(primary_path)),
-        secondary_raster=RasterInput(path=str(secondary_path)) if secondary_path else None,
+        primary_raster=RasterInput(path=str(primary_path), timestamp=primary_timestamp),
+        secondary_raster=(
+            RasterInput(path=str(secondary_path), timestamp=secondary_timestamp)
+            if secondary_path
+            else None
+        ),
         confidence_threshold=confidence,
         enable_physics_verification=enable_physics,
     )
@@ -468,6 +530,7 @@ def analyze_query():
                 "mask_url": f"/api/outputs/masks/{Path(art.mask_image_path).name}" if art.mask_image_path else None,
                 "heatmap_url": f"/api/outputs/heatmaps/{Path(art.heatmap_image_path).name}" if art.heatmap_image_path else None,
                 "overlay_url": f"/api/outputs/overlays/{Path(art.overlay_image_path).name}" if art.overlay_image_path else None,
+                "mosaic_url": f"/api/outputs/overlays/{Path(art.mosaic_image_path).name}" if art.mosaic_image_path else None,
                 "geojson_url": f"/api/outputs/geojson/{Path(art.geojson_path).name}" if art.geojson_path else None,
                 "report_json_url": f"/api/outputs/reports/{Path(art.report_json_path).name}" if art.report_json_path else None,
                 "report_markdown_url": f"/api/outputs/reports/{Path(art.report_markdown_path).name}" if art.report_markdown_path else None,
@@ -491,6 +554,7 @@ def analyze_query():
             "secondary_preview_url": secondary_preview_url,
         })
     except Exception as exc:
+        app.logger.exception("Inference failed in /api/analyze")
         return jsonify({"error": f"Inference failed: {str(exc)}"}), 500
     finally:
         import gc
@@ -602,6 +666,7 @@ def chat_copilot():
                 },
                 "urls": art_urls,
                 "bounding_boxes": stats.get("bounding_boxes", []),
+                "mistral_status": stats.get("mistral_status"),
             })
         except Exception:
             pass
@@ -615,6 +680,42 @@ def chat_copilot():
         f"• **Bi-Temporal Siamese Networks**: Latent subtraction for rapid flood inundation and urban change quantification.\n"
         f"• **Physics Grounding Engine**: Validates all neural predictions against deterministic NDWI, NDVI, NDRE, and NBR spectral indices."
     )
+    mistral_chat_status = None
+    if engine._should_use_mistral_report():
+        try:
+            reply_text = engine.query_mistral_chat(
+                message=user_query,
+                context=f"Active area of interest: {aoi_name}.",
+            )
+            mistral_chat_status = {"provider": "mistral", "model": engine.MISTRAL_MODEL, "active": True}
+        except Exception as exc:
+            app.logger.warning("Mistral chat unavailable (%s); activating Qwen-VL / local fallback.", type(exc).__name__)
+            fallback_vlm = os.environ.get("SATQUERY_FALLBACK_VLM_PROVIDER", "qwen").strip().lower()
+            if fallback_vlm in {"qwen", "ollama", "auto"}:
+                try:
+                    reply_text = engine.query_ollama_chat(
+                        message=user_query,
+                        context=f"Active area of interest: {aoi_name}.",
+                    )
+                    mistral_chat_status = {
+                        "provider": "qwen-vl",
+                        "model": engine.OLLAMA_MODEL,
+                        "active": True,
+                        "fallback": True,
+                    }
+                except Exception as ollama_exc:
+                    app.logger.warning("Ollama Qwen chat fallback unavailable: %s", ollama_exc)
+                    mistral_chat_status = {
+                        "provider": "satquery",
+                        "model": "SatQuery Earth Observation Knowledge Base",
+                        "active": False,
+                    }
+            else:
+                mistral_chat_status = {
+                    "provider": "satquery",
+                    "model": "SatQuery Earth Observation Knowledge Base",
+                    "active": False,
+                }
 
     traces = [
         {
@@ -644,7 +745,8 @@ def chat_copilot():
         "suggestedAction": {
             "label": "Run Neural Analysis on Godavari Scene",
             "actionType": "open-workspace",
-        }
+        },
+        "mistral_status": mistral_chat_status,
     })
 
 
@@ -700,6 +802,7 @@ def list_samples():
                 "recommendedTask": "grounding",
             })
             preview_url = ensure_preview_png(f)
+            dimensions = read_raster_dimensions(f)
             rel = f.resolve().relative_to(INPUTS_DIR.resolve()).as_posix()
             samples.append({
                 "id": f.stem,
@@ -709,6 +812,8 @@ def list_samples():
                 "description": meta["description"],
                 "recommendedTask": meta["recommendedTask"],
                 "size_bytes": f.stat().st_size,
+                "width": dimensions[0] if dimensions else None,
+                "height": dimensions[1] if dimensions else None,
                 "path": str(f),
                 "url": f"/api/inputs/{rel}",
                 "preview_url": preview_url,
@@ -721,6 +826,7 @@ def list_samples():
         p = UPLOADS_DIR / extra_name
         if p.exists():
             preview_url = ensure_preview_png(p)
+            dimensions = read_raster_dimensions(p)
             rel = p.resolve().relative_to(INPUTS_DIR.resolve()).as_posix()
             samples.append({
                 "id": p.stem,
@@ -730,6 +836,8 @@ def list_samples():
                 "description": f"Pre-staged {extra_label} for bi-temporal flood inundation analysis.",
                 "recommendedTask": "change-analysis",
                 "size_bytes": p.stat().st_size,
+                "width": dimensions[0] if dimensions else None,
+                "height": dimensions[1] if dimensions else None,
                 "path": str(p),
                 "url": f"/api/inputs/{rel}",
                 "preview_url": preview_url,
@@ -747,6 +855,7 @@ def list_samples():
             for f in sorted(list(folder.glob("*.tif"))):
                 if f.name in {"0A.tif", "0B.tif", "1A.tif", "1B.tif"}:
                     preview_url = ensure_preview_png(f)
+                    dimensions = read_raster_dimensions(f)
                     rel = f.resolve().relative_to(INPUTS_DIR.resolve()).as_posix()
                     samples.append({
                         "id": f"{folder_name.lower()}_{f.stem}",
@@ -756,6 +865,8 @@ def list_samples():
                         "description": f"{folder_name} scene {f.name} ({desc}).",
                         "recommendedTask": task,
                         "size_bytes": f.stat().st_size,
+                        "width": dimensions[0] if dimensions else None,
+                        "height": dimensions[1] if dimensions else None,
                         "path": str(f),
                         "url": f"/api/inputs/{rel}",
                         "preview_url": preview_url,
@@ -771,6 +882,7 @@ def list_uploads():
     for f in sorted(list(UPLOADS_DIR.rglob("*.*")), reverse=True):
         if allowed_file(f.name) and not f.name.endswith("_preview.png"):
             preview_url = ensure_preview_png(f)
+            dimensions = read_raster_dimensions(f)
             rel_path = f.resolve().relative_to(INPUTS_DIR.resolve()).as_posix()
             subfolder = f.parent.name if f.parent != UPLOADS_DIR else "root"
             uploads.append({
@@ -778,6 +890,8 @@ def list_uploads():
                 "relative_path": rel_path,
                 "folder": subfolder,
                 "size_bytes": f.stat().st_size,
+                "width": dimensions[0] if dimensions else None,
+                "height": dimensions[1] if dimensions else None,
                 "path": str(f),
                 "url": f"/api/inputs/{rel_path}",
                 "preview_url": preview_url,
@@ -800,6 +914,9 @@ def list_reports():
                 stats = data.get("statistics", {})
                 audit = data.get("audit_trace", {})
                 artifacts = data.get("artifacts", {})
+                specialist_metadata = stats.get("specialist_metadata", {})
+                weights_loaded = specialist_metadata.get("weights_loaded", False)
+                mean_probability = stats.get("mean_probability", 0.0)
 
                 overlay_rel = None
                 if artifacts.get("overlay_image_path"):
@@ -811,10 +928,16 @@ def list_reports():
                     "query": q_text,
                     "date": ts.replace("T", " ")[:16] + " UTC",
                     "task": t_type.replace("_", " ").title(),
-                    "confidence": int(stats.get("mean_probability", 0.88) * 100),
-                    "confidenceLevel": "High" if stats.get("mean_probability", 0.88) >= 0.7 else "Medium",
+                    "confidence": int(mean_probability * 100) if weights_loaded else 0,
+                    "confidenceLevel": (
+                        "High" if mean_probability >= 0.7 else "Medium"
+                    ) if weights_loaded else "Preliminary",
                     "answer": data.get("summary_text", ""),
-                    "modelsUsed": [audit.get("specialist_model", "ConvNeXt-v2 Base")],
+                    "modelsUsed": (
+                        [audit.get("specialist_model", "ConvNeXt-v2 Base")]
+                        if weights_loaded
+                        else ["Spectral band rules (no trained specialist weights)"]
+                    ),
                     "executionTime": f"{audit.get('execution_time_ms', 65.0):.1f} ms",
                     "status": "Generated",
                     "inputSummary": f"Scene Analysis ({stats.get('detected_pixel_count', 0):,} px delineated)",

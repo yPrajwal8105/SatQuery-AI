@@ -522,13 +522,17 @@ def verify_detection_physics(
             }
 
     return {
-        "is_verified": True,
+        "is_verified": None,
+        "verification_available": False,
         "target": target,
-        "index_name": "Physical Light Check",
-        "mean_index_value": 0.0,
-        "agreement_percentage": 100.0,
-        "threshold": 0.0,
+        "index_name": "Unavailable",
+        "mean_index_value": None,
+        "agreement_percentage": None,
+        "threshold": None,
         "bbox": [x_min, y_min, x_max, y_max],
-        "easy_explanation": f"Light levels are consistent with natural satellite observations for {target}.",
+        "easy_explanation": (
+            f"The spectral bands needed to independently verify {target} were unavailable, "
+            "including near-infrared where required; no pass/fail check was performed."
+        ),
     }
 

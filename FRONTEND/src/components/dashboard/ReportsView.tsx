@@ -38,6 +38,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ customReports = [], on
           date: r.date,
           task: r.task,
           confidence: r.confidence,
+          confidenceLevel: r.confidenceLevel,
           answer: r.answer,
           modelsUsed: r.modelsUsed,
           executionTime: r.executionTime,
@@ -77,6 +78,29 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ customReports = [], on
 
   const handlePrintReport = () => {
     window.print();
+  };
+
+  const renderSavedAnswer = (answer: string) => {
+    const technicalSection = answer.match(/(?:^|\n)## Technical Details\s*\n/);
+    if (!technicalSection || technicalSection.index === undefined) {
+      return <div className="whitespace-pre-wrap">{answer}</div>;
+    }
+
+    return (
+      <>
+        <div className="whitespace-pre-wrap">
+          {answer.slice(0, technicalSection.index)}
+        </div>
+        <details className="mt-4 rounded-lg border border-slate-200 bg-white">
+          <summary className="cursor-pointer px-3 py-2 text-xs font-bold text-slate-700">
+            Technical Details
+          </summary>
+          <div className="border-t border-slate-200 px-3 py-2 whitespace-pre-wrap">
+            {answer.slice(technicalSection.index + technicalSection[0].length)}
+          </div>
+        </details>
+      </>
+    );
   };
 
   return (
@@ -149,8 +173,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ customReports = [], on
                     "{report.query}"
                   </p>
                   <div className="mt-2.5 pt-2 border-t border-slate-100 flex items-center justify-between text-[10px]">
-                    <span className="text-emerald-600 font-bold">
-                      {report.confidence}% Conf.
+                    <span className={`font-bold ${
+                      report.confidenceLevel === 'Preliminary' ||
+                      report.fullAnalysis?.confidenceLevel === 'Preliminary'
+                        ? 'text-amber-700'
+                        : 'text-emerald-600'
+                    }`}>
+                      {report.confidenceLevel === 'Preliminary' ||
+                      report.fullAnalysis?.confidenceLevel === 'Preliminary'
+                        ? 'Preliminary estimate'
+                        : `${report.confidence}% score`}
                     </span>
                     <span className="text-slate-400">{report.executionTime}</span>
                   </div>
@@ -230,13 +262,21 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ customReports = [], on
                 <span className="text-[10px] uppercase font-bold text-blue-700">
                   Answer
                 </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-xs font-bold">
-                  {selectedReport.confidence}% Confidence
+                <span className={`px-2 py-0.5 rounded text-xs font-bold ${
+                  selectedReport.confidenceLevel === 'Preliminary' ||
+                  selectedReport.fullAnalysis?.confidenceLevel === 'Preliminary'
+                    ? 'bg-amber-100 text-amber-900'
+                    : 'bg-emerald-100 text-emerald-800'
+                }`}>
+                  {selectedReport.confidenceLevel === 'Preliminary' ||
+                  selectedReport.fullAnalysis?.confidenceLevel === 'Preliminary'
+                    ? 'Preliminary band-based estimate'
+                    : `${selectedReport.confidence}% model score (not certainty)`}
                 </span>
               </div>
-              <p className="text-sm font-medium text-slate-900 leading-relaxed">
-                {selectedReport.answer}
-              </p>
+              <div className="text-sm font-medium text-slate-900 leading-relaxed break-words">
+                {renderSavedAnswer(selectedReport.answer)}
+              </div>
             </div>
 
             {/* 3. Visual Evidence Snapshot */}
@@ -280,8 +320,23 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ customReports = [], on
               </div>
 
               <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-500">
-                <span>Validation: Standard Quality Assurance Verification</span>
-                <span className="text-emerald-600 font-bold">Verified</span>
+                <span>
+                  {selectedReport.confidenceLevel === 'Preliminary' ||
+                  selectedReport.fullAnalysis?.confidenceLevel === 'Preliminary'
+                    ? 'Validation: specialist weights unavailable; band rules only'
+                    : 'Validation: physics checks recorded'}
+                </span>
+                <span className={`font-bold ${
+                  selectedReport.confidenceLevel === 'Preliminary' ||
+                  selectedReport.fullAnalysis?.confidenceLevel === 'Preliminary'
+                    ? 'text-amber-700'
+                    : 'text-emerald-600'
+                }`}>
+                  {selectedReport.confidenceLevel === 'Preliminary' ||
+                  selectedReport.fullAnalysis?.confidenceLevel === 'Preliminary'
+                    ? 'Preliminary'
+                    : 'Checks recorded'}
+                </span>
               </div>
             </div>
           </div>

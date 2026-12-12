@@ -10,6 +10,11 @@ env/
 venv/
 ENV/
 
+# Local credentials and environment configuration
+.env
+.env.*
+!.env.example
+
 # Output predictions and generated reports
 data/outputs/geojson/*
 !data/outputs/geojson/.gitkeep

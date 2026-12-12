@@ -5,10 +5,15 @@ import { AnalysisResultData } from '../../types';
 interface ExecutionSummaryProps {
   summary: AnalysisResultData['executionSummary'];
   confidence: number;
+  confidenceLevel: AnalysisResultData['confidenceLevel'];
 }
 
-export const ExecutionSummary: React.FC<ExecutionSummaryProps> = ({ summary, confidence }) => {
-  const [isExpanded, setIsExpanded] = useState(true);
+export const ExecutionSummary: React.FC<ExecutionSummaryProps> = ({
+  summary,
+  confidence,
+  confidenceLevel
+}) => {
+  const [isExpanded, setIsExpanded] = useState(false);
 
   return (
     <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden shadow-sm">
@@ -24,10 +29,10 @@ export const ExecutionSummary: React.FC<ExecutionSummaryProps> = ({ summary, con
           </div>
           <div>
             <h4 className="text-sm font-bold text-slate-900">
-              How SatQuery AI analyzed this
+              Technical Details
             </h4>
             <p className="text-[11px] text-slate-500">
-              Step-by-step summary of how your request was processed
+              Optional model and processing information
             </p>
           </div>
         </div>
@@ -93,10 +98,16 @@ export const ExecutionSummary: React.FC<ExecutionSummaryProps> = ({ summary, con
               <span>•</span>
               <span>Processing Time: {summary.latencyMs} ms</span>
               <span>•</span>
-              <span>Confidence: {confidence}%</span>
+              <span>
+                {confidenceLevel === 'Preliminary'
+                  ? 'Model score: unavailable (preliminary estimate)'
+                  : `Model score: ${confidence}% (not certainty)`}
+              </span>
             </div>
-            <span className="text-blue-600 font-semibold">
-              Verified Output
+            <span className={`font-semibold ${
+              confidenceLevel === 'Preliminary' ? 'text-amber-700' : 'text-blue-600'
+            }`}>
+              {confidenceLevel === 'Preliminary' ? 'Preliminary spectral estimate' : 'Trained specialist model result'}
             </span>
           </div>
         </div>

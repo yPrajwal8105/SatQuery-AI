@@ -5,6 +5,7 @@ for 12-channel Sentinel-2 optical and 2-channel Sentinel-1/EOS-04 SAR rasters.
 """
 
 from pathlib import Path
+import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -13,6 +14,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from satquery_core.src.ingestion.geotiff_loader import GeoTIFFData
+
+
+logger = logging.getLogger(__name__)
 
 
 class GlobalResponseNorm(nn.Module):
@@ -173,11 +177,17 @@ class SingleImageSpecialist:
             depth=4,
         ).to(self.device)
 
+        self.weights_loaded = False
         if checkpoint_path is not None:
             chk = Path(checkpoint_path)
             if chk.exists():
                 state_dict = torch.load(chk, map_location=self.device)
                 self.model.load_state_dict(state_dict)
+                self.weights_loaded = True
+            else:
+                logger.warning("Specialist checkpoint not found at %s; using spectral rules only.", chk)
+        else:
+            logger.warning("No specialist checkpoint configured; using spectral rules only.")
 
         self.model.eval()
 
@@ -237,22 +247,22 @@ class SingleImageSpecialist:
         accum_logits = np.zeros((self.num_classes, height, width), dtype=np.float32)
         count_map = np.zeros((height, width), dtype=np.float32)
 
-        # Sliding window tiling in inference mode
-        with torch.inference_mode():
-            for r in range(0, height, stride):
-                r_end = min(r + tile_size, height)
-                r_start = max(0, r_end - tile_size)
+        if self.weights_loaded:
+            with torch.inference_mode():
+                for r in range(0, height, stride):
+                    r_end = min(r + tile_size, height)
+                    r_start = max(0, r_end - tile_size)
 
-                for c in range(0, width, stride):
-                    c_end = min(c + tile_size, width)
-                    c_start = max(0, c_end - tile_size)
+                    for c in range(0, width, stride):
+                        c_end = min(c + tile_size, width)
+                        c_start = max(0, c_end - tile_size)
 
-                    tile = input_array[:, r_start:r_end, c_start:c_end]
-                    tensor = torch.from_numpy(tile).unsqueeze(0).to(self.device)
+                        tile = input_array[:, r_start:r_end, c_start:c_end]
+                        tensor = torch.from_numpy(tile).unsqueeze(0).to(self.device)
 
-                    logits = self.model(tensor).squeeze(0).cpu().numpy()
-                    accum_logits[:, r_start:r_end, c_start:c_end] += logits
-                    count_map[r_start:r_end, c_start:c_end] += 1.0
+                        logits = self.model(tensor).squeeze(0).cpu().numpy()
+                        accum_logits[:, r_start:r_end, c_start:c_end] += logits
+                        count_map[r_start:r_end, c_start:c_end] += 1.0
 
         # Average overlaps
         count_map = np.maximum(count_map, 1.0)
@@ -310,7 +320,7 @@ class SingleImageSpecialist:
                 b_nir = None
                 has_nir = False
 
-            if has_nir and b_nir is not None:
+            elif has_nir and b_nir is not None:
                 ndwi_map = (b_green - b_nir) / (b_green + b_nir + 1e-6)
                 ndvi_map = (b_nir - b_red) / (b_nir + b_red + 1e-6)
                 thresh_red = 0.12 if np.max(b_red) <= 1.0 else 30.0
@@ -318,16 +328,28 @@ class SingleImageSpecialist:
                 veg_frac = float(np.mean(ndvi_map > 0.30))
                 urban_frac = float(np.mean((b_red > thresh_red) & (ndwi_map <= 0.05) & (ndvi_map <= 0.30)))
                 barren_frac = max(0.0, 1.0 - (water_frac + veg_frac + urban_frac))
+            elif geotiff.count == 1 and "ndvi" in str(geotiff.file_path or "").lower():
+                ndvi_vals = geotiff.get_band(1).astype(np.float32)
+                veg_frac = float(np.mean(ndvi_vals > 0.30))
+                water_frac = float(np.mean(ndvi_vals <= 0.02))
+                urban_frac = 0.0
+                barren_frac = max(0.0, 1.0 - (water_frac + veg_frac))
             else:
                 bright = (b_red + b_green + b_blue) / 3.0
-                thresh_bright = 0.22 if np.max(bright) <= 1.0 else 55.0
-                ndwi_gr = (b_green - b_red) / (b_green + b_red + 1e-6)
-                ndwi_br = (b_blue - b_red) / (b_blue + b_red + 1e-6)
-                ndwi_v = np.maximum(ndwi_gr, ndwi_br)
-                vari = (b_green - b_red) / (b_green + b_red - b_blue + 1e-6)
-                water_frac = float(np.mean(ndwi_v > 0.05))
-                veg_frac = float(np.mean((vari > 0.12) & (ndwi_v <= 0.05)))
-                urban_frac = float(np.mean((bright > thresh_bright) & (ndwi_v <= 0.05) & (vari <= 0.12)))
+                scale_div = 255.0 if np.max(bright) > 1.5 else 1.0
+                r_n = b_red / scale_div
+                g_n = b_green / scale_div
+                b_n = b_blue / scale_div
+                bright_n = (r_n + g_n + b_n) / 3.0
+                exg = 2.0 * g_n - r_n - b_n
+                ndwi_blue = (b_n - r_n) / (b_n + r_n + 1e-6)
+                water_mask = (ndwi_blue > 0.06) & (b_n > r_n + 0.01) & (b_n >= g_n - 0.005) & (bright_n < 0.45)
+                veg_mask = (~water_mask) & (g_n >= r_n) & (exg > 0.012)
+                neutral_tint = np.abs(r_n - b_n) < 0.08
+                urban_mask = (~water_mask) & (~veg_mask) & neutral_tint & (bright_n > 0.46)
+                water_frac = float(np.mean(water_mask))
+                veg_frac = float(np.mean(veg_mask))
+                urban_frac = float(np.mean(urban_mask))
                 barren_frac = max(0.0, 1.0 - (water_frac + veg_frac + urban_frac))
 
             class_distribution = {
@@ -339,8 +361,10 @@ class SingleImageSpecialist:
             dominant_class_name = max(class_distribution, key=class_distribution.get)
         elif self.modality == "sar":
             sb1 = geotiff.get_band(1)
-            # SAR backscatter thresholds
-            water_frac = float(np.mean(sb1 < -18.0))
+            raw_dtype = str(geotiff.metadata.get("dtype", "")).lower()
+            # 8-bit rendered SAR visuals map linearly to [-30, 0] dB; use stricter calm-water cutoff
+            water_thresh_db = -23.5 if raw_dtype in {"uint8", "byte", "|u1", "u1"} else -18.0
+            water_frac = float(np.mean(sb1 < water_thresh_db))
             urban_frac = float(np.mean(sb1 > -11.0))
             veg_frac = max(0.0, 1.0 - (water_frac + urban_frac))
             class_distribution = {
@@ -375,44 +399,83 @@ class SingleImageSpecialist:
 
         target_name = self.class_names[target_idx]
         target_prob = probs[target_idx]
-        neural_norm = target_prob / (np.percentile(target_prob, 92) + 1e-6)
-        neural_norm = np.clip(neural_norm, 0.0, 1.0)
+        if self.weights_loaded:
+            neural_norm = target_prob / (np.percentile(target_prob, 92) + 1e-6)
+            neural_norm = np.clip(neural_norm, 0.0, 1.0)
+        else:
+            neural_norm = np.zeros((orig_height, orig_width), dtype=np.float32)
 
         # Grounding with calibrated physical radiometric prior
         if self.modality == "optical":
             if target_name in ["water", "open_water", "flooded_land"]:
-                if has_nir and b_nir is not None:
+                if geotiff.count == 1 and "ndvi" in str(geotiff.file_path or "").lower():
+                    ndvi_vals = geotiff.get_band(1).astype(np.float32)
+                    spectral_prob = 1.0 / (1.0 + np.exp(np.clip(24.0 * (ndvi_vals - 0.02), -50.0, 50.0)))
+                elif has_nir and b_nir is not None:
                     ndwi = (b_green - b_nir) / (b_green + b_nir + 1e-6)
                     spectral_prob = 1.0 / (1.0 + np.exp(-12.0 * (ndwi - 0.05)))
                 else:
-                    ndwi_gr = (b_green - b_red) / (b_green + b_red + 1e-6)
                     ndwi_br = (b_blue - b_red) / (b_blue + b_red + 1e-6)
-                    ndwi_visual = np.maximum(ndwi_gr, ndwi_br)
-                    spectral_prob = 1.0 / (1.0 + np.exp(np.clip(-14.0 * (ndwi_visual - 0.05), -50.0, 50.0)))
+                    blue_ok = (b_blue > b_red) & (b_blue >= b_green * 0.96)
+                    spectral_prob = np.where(
+                        blue_ok,
+                        1.0 / (1.0 + np.exp(np.clip(-14.0 * (ndwi_br - 0.06), -50.0, 50.0))),
+                        0.05,
+                    ).astype(np.float32)
                 # Calibrated confidence boost for validated water
                 target_prob = 0.25 * neural_norm + 0.75 * spectral_prob
                 valid_mask = spectral_prob > 0.45
                 target_prob[valid_mask] = 0.75 + 0.20 * target_prob[valid_mask]
 
             elif target_name in ["cropland", "dense_forest", "shrubland", "vegetation"]:
-                if has_nir and b_nir is not None:
+                if geotiff.count == 1 and "ndvi" in str(geotiff.file_path or "").lower():
+                    ndvi_vals = geotiff.get_band(1).astype(np.float32)
+                    spectral_prob = 1.0 / (1.0 + np.exp(np.clip(-14.0 * (ndvi_vals - 0.30), -50.0, 50.0)))
+                elif has_nir and b_nir is not None:
                     ndvi = (b_nir - b_red) / (b_nir + b_red + 1e-6)
                     spectral_prob = 1.0 / (1.0 + np.exp(np.clip(-12.0 * (ndvi - 0.25), -50.0, 50.0)))
                 else:
-                    vari = (b_green - b_red) / (b_green + b_red - b_blue + 1e-6)
-                    spectral_prob = 1.0 / (1.0 + np.exp(np.clip(-14.0 * (vari - 0.15), -50.0, 50.0)))
+                    scale_div = 255.0 if np.max(b_green) > 1.5 else 1.0
+                    exg = (2.0 * b_green - b_red - b_blue) / scale_div
+                    spectral_prob = np.where(
+                        b_green >= b_red,
+                        1.0 / (1.0 + np.exp(np.clip(-45.0 * (exg - 0.015), -50.0, 50.0))),
+                        0.08,
+                    ).astype(np.float32)
                 target_prob = 0.25 * neural_norm + 0.75 * spectral_prob
                 valid_mask = spectral_prob > 0.5
                 target_prob[valid_mask] = 0.70 + 0.25 * target_prob[valid_mask]
 
             elif target_name in ["urban", "built_up", "building"]:
                 brightness = (b_red + b_green + b_blue) / 3.0
-                thresh = 0.22 if np.max(brightness) <= 1.0 else 55.0
-                scale = 12.0 if np.max(brightness) <= 1.0 else 0.05
-                spectral_prob = 1.0 / (1.0 + np.exp(np.clip(-scale * (brightness - thresh), -50.0, 50.0)))
+                scale_div = 255.0 if np.max(brightness) > 1.5 else 1.0
+                r_n = b_red / scale_div
+                g_n = b_green / scale_div
+                b_n = b_blue / scale_div
+                bright_n = (r_n + g_n + b_n) / 3.0
+                exg = 2.0 * g_n - r_n - b_n
+                neutral_tint = np.abs(r_n - b_n) < 0.08
+                raw_urban = 1.0 / (1.0 + np.exp(np.clip(-14.0 * (bright_n - 0.46), -50.0, 50.0)))
+                spectral_prob = np.where(neutral_tint & (exg <= 0.012), raw_urban, 0.12).astype(np.float32)
                 target_prob = 0.25 * neural_norm + 0.75 * spectral_prob
                 valid_mask = spectral_prob > 0.45
                 target_prob[valid_mask] = 0.76 + 0.22 * target_prob[valid_mask]
+            elif target_name in ["barren", "bare_soil", "soil", "fallow"]:
+                brightness = (b_red + b_green + b_blue) / 3.0
+                scale_div = 255.0 if np.max(brightness) > 1.5 else 1.0
+                r_n = b_red / scale_div
+                g_n = b_green / scale_div
+                b_n = b_blue / scale_div
+                exg = 2.0 * g_n - r_n - b_n
+                soil_idx = (r_n - b_n) / (r_n + b_n + 1e-6)
+                spectral_prob = np.where(
+                    (r_n > b_n) & (exg <= 0.015),
+                    1.0 / (1.0 + np.exp(np.clip(-14.0 * (soil_idx - 0.04), -50.0, 50.0))),
+                    0.10,
+                ).astype(np.float32)
+                target_prob = 0.25 * neural_norm + 0.75 * spectral_prob
+                valid_mask = spectral_prob > 0.45
+                target_prob[valid_mask] = 0.74 + 0.20 * target_prob[valid_mask]
             else:
                 target_prob = 0.40 * neural_norm + 0.60 * target_prob
 
@@ -455,6 +518,8 @@ class SingleImageSpecialist:
             "detected_pixel_count": detected_count,
             "total_pixels": int(height * width),
             "area_percentage": float(np.round((detected_count / (height * width)) * 100.0, 2)),
+            "weights_loaded": self.weights_loaded,
+            "analysis_method": "trained_model_and_spectral_checks" if self.weights_loaded else "spectral_rules_only",
         }
 
         return target_prob, binary_mask, metadata

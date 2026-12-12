@@ -150,6 +150,7 @@ class OutputArtifacts(BaseModel):
     mask_image_path: Optional[str] = Field(default=None, description="Path where binary prediction mask is saved")
     heatmap_image_path: Optional[str] = Field(default=None, description="Path where probability heatmap is saved")
     overlay_image_path: Optional[str] = Field(default=None, description="Path where visual evidence overlay image is saved")
+    mosaic_image_path: Optional[str] = Field(default=None, description="Path where side-by-side adjacent-tile seam preview is saved")
     geojson_path: Optional[str] = Field(default=None, description="Path where RFC 7946 GeoJSON vector file is saved")
     report_json_path: Optional[str] = Field(default=None, description="Path where structured JSON analysis report is saved")
     report_markdown_path: Optional[str] = Field(default=None, description="Path where formatted Markdown analysis report is saved")

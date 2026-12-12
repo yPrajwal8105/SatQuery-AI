@@ -35,6 +35,7 @@ export const AnalysisHistoryView: React.FC<AnalysisHistoryViewProps> = ({
           date: r.date,
           task: r.task,
           confidence: r.confidence,
+          confidenceLevel: r.confidenceLevel,
           answer: r.answer,
           modelsUsed: r.modelsUsed,
           executionTime: r.executionTime,
@@ -125,7 +126,7 @@ export const AnalysisHistoryView: React.FC<AnalysisHistoryViewProps> = ({
                 <th className="py-3 px-4">Query</th>
                 <th className="py-3 px-4">Task</th>
                 <th className="py-3 px-4">Date</th>
-                <th className="py-3 px-4">Confidence</th>
+                <th className="py-3 px-4">Model score</th>
                 <th className="py-3 px-4 text-right">Actions</th>
               </tr>
             </thead>
@@ -157,8 +158,16 @@ export const AnalysisHistoryView: React.FC<AnalysisHistoryViewProps> = ({
 
                   {/* Confidence */}
                   <td className="py-3.5 px-4">
-                    <span className="font-bold text-emerald-600">
-                      {row.confidence}%
+                    <span className={`font-bold ${
+                      row.confidenceLevel === 'Preliminary' ||
+                      row.fullAnalysis?.confidenceLevel === 'Preliminary'
+                        ? 'text-amber-700'
+                        : 'text-emerald-600'
+                    }`}>
+                      {row.confidenceLevel === 'Preliminary' ||
+                      row.fullAnalysis?.confidenceLevel === 'Preliminary'
+                        ? 'Preliminary estimate'
+                        : `${row.confidence}% score`}
                     </span>
                   </td>
 

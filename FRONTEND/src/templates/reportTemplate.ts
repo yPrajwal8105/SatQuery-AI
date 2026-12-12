@@ -7,16 +7,42 @@ import { ReportItem } from '../types';
 export function generateReportHtml(report: ReportItem): string {
   const fullAnalysis = report.fullAnalysis;
   const stats = fullAnalysis?.evidence?.stats || [];
+  const isPreliminary =
+    report.confidenceLevel === 'Preliminary' ||
+    fullAnalysis?.confidenceLevel === 'Preliminary';
+  const htmlEntities: Record<string, string> = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  };
+  const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => htmlEntities[char]);
+  const formattedAnswer = (report.answer || '').split(/\r?\n/).map(line => {
+    if (!line.trim()) return '<div class="answer-spacer"></div>';
+    if (/^#{1,3}\s/.test(line)) {
+      const depth = line.match(/^#+/)?.[0].length || 1;
+      const heading = escapeHtml(line.replace(/^#{1,3}\s/, ''));
+      return `<h${depth + 1} class="answer-heading">${heading}</h${depth + 1}>`;
+    }
+
+    const isBullet = line.startsWith('- ');
+    const content = escapeHtml(isBullet ? line.slice(2) : line)
+      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    return isBullet
+      ? `<div class="answer-bullet">&bull; ${content}</div>`
+      : `<p>${content}</p>`;
+  }).join('');
   
   // Extract quantitative metrics if available, or compute fallbacks
-  const areaStat = stats.find(s => s.label.toLowerCase().includes('extent') || s.label.toLowerCase().includes('area'))?.value || '14.82 ha';
-  const pixelStat = stats.find(s => s.label.toLowerCase().includes('pixel'))?.value || '24,890 px';
-  const coverageStat = stats.find(s => s.label.toLowerCase().includes('coverage'))?.value || '3.8%';
-  const physicsVerdict = stats.find(s => s.label.toLowerCase().includes('physics'))?.value || 'Verified (Spectral Index Concordance)';
+  const areaStat = stats.find(s => s.label.toLowerCase().includes('extent') || s.label.toLowerCase().includes('area'))?.value || 'Not recorded';
+  const pixelStat = stats.find(s => s.label.toLowerCase().includes('pixel'))?.value || 'Not recorded';
+  const coverageStat = stats.find(s => s.label.toLowerCase().includes('coverage'))?.value || 'Not recorded';
+  const physicsVerdict = stats.find(s => s.label.toLowerCase().includes('physics') || s.label.toLowerCase().includes('signal'))?.value || 'Not recorded';
 
   const modelsUsedList = (report.modelsUsed && report.modelsUsed.length > 0)
     ? report.modelsUsed.join(', ')
-    : 'ConvNeXt-v2 Optical/SAR Specialist & Physics Sanity Engine';
+    : 'Not recorded';
 
   return `
 <!DOCTYPE html>
@@ -195,7 +221,20 @@ export function generateReportHtml(report: ReportItem): string {
       font-size: 13px;
       color: #1e293b;
       line-height: 1.6;
-      white-space: pre-line;
+    }
+    .answer-body p {
+      margin: 0 0 5px;
+    }
+    .answer-body .answer-heading {
+      margin: 12px 0 5px;
+      color: #1d4ed8;
+      font-size: 13px;
+    }
+    .answer-body .answer-bullet {
+      margin-left: 8px;
+    }
+    .answer-body .answer-spacer {
+      height: 5px;
     }
 
     /* Metrics Table */
@@ -229,6 +268,16 @@ export function generateReportHtml(report: ReportItem): string {
       background: #ecfdf5;
       color: #065f46;
       border: 1px solid #a7f3d0;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-weight: 700;
+      font-size: 11px;
+    }
+    .badge-medium {
+      display: inline-block;
+      background: #fffbeb;
+      color: #92400e;
+      border: 1px solid #fde68a;
       padding: 2px 6px;
       border-radius: 4px;
       font-weight: 700;
@@ -277,6 +326,19 @@ export function generateReportHtml(report: ReportItem): string {
       border-radius: 50%;
       background: #10b981;
     }
+    .preliminary-stamp {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      color: #b45309;
+      text-transform: uppercase;
+      font-size: 10px;
+      letter-spacing: 0.5px;
+    }
+    .preliminary-stamp .stamp-dot {
+      background: #f59e0b;
+    }
   </style>
 </head>
 <body>
@@ -287,7 +349,7 @@ export function generateReportHtml(report: ReportItem): string {
         <div class="brand-logo-icon">🛰️</div>
         <div>
           <div class="brand-name">SatQuery <span>AI</span></div>
-          <div class="brand-subtitle">Autonomous Satellite Reasoning & Verification Engine</div>
+          <div class="brand-subtitle">Satellite image explanation and analysis summary</div>
         </div>
       </div>
       <div class="dossier-meta">
@@ -300,7 +362,7 @@ export function generateReportHtml(report: ReportItem): string {
     <!-- Title Block -->
     <div class="doc-title-block">
       <h1 class="doc-title">${report.title}</h1>
-      <div class="doc-subtitle">Task Classification: <strong>${report.task}</strong> • Verification Status: <strong style="color: #059669;">Validated</strong></div>
+      <div class="doc-subtitle">Task: <strong>${report.task}</strong> • Analysis status: <strong>${isPreliminary ? 'Preliminary estimate' : 'Model score available; not certainty'}</strong></div>
     </div>
 
     <!-- Metadata Grid -->
@@ -315,11 +377,13 @@ export function generateReportHtml(report: ReportItem): string {
       </div>
       <div class="meta-item">
         <div class="meta-label">Inference Latency</div>
-        <div class="meta-value">${report.executionTime || '68 ms'}</div>
+        <div class="meta-value">${report.executionTime || 'Not recorded'}</div>
       </div>
       <div class="meta-item">
-        <div class="meta-label">AI Confidence</div>
-        <div class="meta-value"><span class="badge-high">${report.confidence}% Confirmed</span></div>
+        <div class="meta-label">${isPreliminary ? 'Analysis Status' : 'Model Score'}</div>
+        <div class="meta-value"><span class="${isPreliminary ? 'badge-medium' : 'badge-high'}">${
+          isPreliminary ? 'Preliminary band-based estimate' : `${report.confidence}% (not certainty)`
+        }</span></div>
       </div>
     </div>
 
@@ -331,8 +395,8 @@ export function generateReportHtml(report: ReportItem): string {
 
     <!-- Answer & Findings -->
     <div class="section-card">
-      <div class="section-title">Executive Findings & Verified Reasoning</div>
-      <div class="answer-body">${report.answer}</div>
+      <div class="section-title">Executive Findings & Reasoning</div>
+      <div class="answer-body">${formattedAnswer}</div>
     </div>
 
     <!-- Quantitative Remote Sensing Metrics -->
@@ -343,29 +407,29 @@ export function generateReportHtml(report: ReportItem): string {
           <tr>
             <th>Measurement Property</th>
             <th>Observed Value</th>
-            <th>Verification Status</th>
+            <th>What this means</th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <td>Estimated Surface Extent</td>
             <td><strong>${areaStat}</strong></td>
-            <td><span class="badge-high">Calibrated</span></td>
+            <td>Pixels highlighted by the analysis; not confirmed feature area</td>
           </tr>
           <tr>
             <td>Delineated Pixel Footprint</td>
             <td><strong>${pixelStat}</strong></td>
-            <td><span class="badge-high">Exact</span></td>
+            <td>Number of pixels in the highlighted mask</td>
           </tr>
           <tr>
             <td>Scene Coverage Percentage</td>
             <td><strong>${coverageStat}</strong></td>
-            <td><span class="badge-high">Measured</span></td>
+            <td>Share of the image that was highlighted</td>
           </tr>
           <tr>
-            <td>Physics Verification Engine</td>
+            <td>Signal consistency checks</td>
             <td><strong>${physicsVerdict}</strong></td>
-            <td><span class="badge-high">100% Concordance</span></td>
+            <td>Checks do not confirm the land-cover type</td>
           </tr>
         </tbody>
       </table>
@@ -381,18 +445,26 @@ export function generateReportHtml(report: ReportItem): string {
         </div>
         <div class="audit-box">
           <div class="meta-label">Quality Assurance Verification</div>
-          <div class="meta-value">Standard Spectral Index Concordance Verified</div>
+          <div class="meta-value">${
+            isPreliminary
+              ? 'Specialist weights unavailable; spectral thresholds only'
+              : 'Trained specialist model was available; its score is not a guarantee'
+          }</div>
         </div>
       </div>
     </div>
 
     <!-- Footer -->
     <div class="report-footer">
-      <div class="verified-stamp">
+      <div class="${isPreliminary ? 'preliminary-stamp' : 'verified-stamp'}">
         <span class="stamp-dot"></span>
-        <span>Verified by SatQuery AI Geospatial Engine</span>
+        <span>${
+          isPreliminary
+            ? 'Preliminary estimate — not a verified detection'
+            : 'Generated by SatQuery AI Geospatial Engine'
+        }</span>
       </div>
-      <div>Generated automatically • Official SIH26167 Compliance Standard</div>
+      <div>Generated automatically by SatQuery AI</div>
     </div>
   </div>
 </body>

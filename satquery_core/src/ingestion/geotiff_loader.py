@@ -209,6 +209,34 @@ class GeoTIFFLoader:
         """
         self.default_crs = CRS.from_string(default_crs)
 
+    @staticmethod
+    def _record_source_metadata(
+        profile: Dict[str, Any],
+        source_crs: Any,
+        transform: Any,
+        tags: Dict[str, Any],
+    ) -> None:
+        identity_transform = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        profile["has_georeferencing"] = (
+            source_crs is not None
+            and tuple(transform)[:6] != identity_transform
+        )
+        normalized_tags = {str(key).upper(): value for key, value in tags.items()}
+        profile["acquisition_datetime"] = next(
+            (
+                normalized_tags[key]
+                for key in (
+                    "ACQUISITION_DATE",
+                    "DATE_ACQUIRED",
+                    "SENSING_TIME",
+                    "TIFFTAG_DATETIME",
+                    "DATETIME",
+                )
+                if normalized_tags.get(key)
+            ),
+            None,
+        )
+
     def load(
         self,
         source: Union[str, Path],
@@ -261,6 +289,7 @@ class GeoTIFFLoader:
                     nodata = src.nodata
                     bounds = (src.bounds.left, src.bounds.bottom, src.bounds.right, src.bounds.top)
                     profile = src.profile.copy()
+                    self._record_source_metadata(profile, src.crs, transform, src.tags())
 
                     # Extract band descriptions if present
                     band_descriptions = [src.descriptions[i] or f"B{i+1}" for i in range(total_bands)]
@@ -344,6 +373,8 @@ class GeoTIFFLoader:
                 "crs": self.default_crs,
                 "transform": transform,
                 "nodata": None,
+                "has_georeferencing": False,
+                "acquisition_datetime": None,
             }
             return GeoTIFFData(
                 array=arr,
@@ -423,6 +454,7 @@ class GeoTIFFLoader:
             nodata = ref_src.nodata
             bounds = (ref_src.bounds.left, ref_src.bounds.bottom, ref_src.bounds.right, ref_src.bounds.top)
             profile = ref_src.profile.copy()
+            self._record_source_metadata(profile, ref_src.crs, transform, ref_src.tags())
 
         stacked_bands: List[np.ndarray] = []
         for b_file in sorted_files:
@@ -492,6 +524,8 @@ class GeoTIFFLoader:
                     "crs": self.default_crs,
                     "transform": transform,
                     "nodata": None,
+                    "has_georeferencing": False,
+                    "acquisition_datetime": None,
                 }
 
                 return GeoTIFFData(
@@ -534,6 +568,8 @@ class GeoTIFFLoader:
             crs = src.crs if src.crs is not None else self.default_crs
             total_bands = src.count
             nodata = src.nodata
+            metadata = src.profile.copy()
+            self._record_source_metadata(metadata, src.crs, src.transform, src.tags())
 
             target_bands = [int(b) for b in bands] if bands is not None else None
             if target_bands:
@@ -562,7 +598,7 @@ class GeoTIFFLoader:
                 count=count,
                 nodata=nodata,
                 bounds=(win_bounds[0], win_bounds[1], win_bounds[2], win_bounds[3]),
-                metadata=src.profile.copy(),
+                metadata=metadata,
                 file_path=str(path),
                 band_names=band_names,
             )

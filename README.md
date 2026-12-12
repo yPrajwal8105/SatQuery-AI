@@ -119,6 +119,20 @@ Every neural backbone has been calibrated with domain-specific remote sensing da
 - **Python 3.10+** (with `torch`, `rasterio`, `flask`, `numpy`, `PIL`)
 - **Node.js 18+** & **npm**
 
+Image reports use the local Ollama model **`qwen2.5vl:3b`** for a short visual-only caption. Start Ollama (`ollama serve`) and ensure this vision model is installed; the app sends it an RGB preview through the local Ollama API. The caption describes visible colors and patterns only; SatQuery builds report measurements from structured analysis results.
+
+For an optional plain-language explanation, configure a Mistral API key in the backend process environment with `MISTRAL_API_KEY` and set `SATQUERY_REPORT_PROVIDER=mistral` (or leave the default `auto` to use Mistral whenever a key is present). The app sends Mistral the user's text query and SatQuery's text report, **not the satellite image**. SatQuery's evidence, measurements, and caveats remain in the report; if Mistral is unavailable, the deterministic report is retained. Mistral API usage may incur charges under your account. Set `SATQUERY_REPORT_PROVIDER=local` to disable Mistral and use the local report/Qwen caption path. You can optionally select a model with `SATQUERY_MISTRAL_MODEL` (default: `mistral-small-latest`). Never put API keys in source code or commit them; revoke and replace a key if it has been exposed.
+
+On macOS/Linux, set a **new, rotated key** in the terminal before starting the backend:
+```bash
+export MISTRAL_API_KEY="your-new-mistral-api-key"
+export SATQUERY_REPORT_PROVIDER=mistral
+python satquery_server.py
+```
+To switch back to local report generation, set `SATQUERY_REPORT_PROVIDER=local` and restart the backend.
+
+If Ollama is unavailable, the app tries **Qwen3-VL-7B-Instruct** with the SatQuery LoRA adapter from the local Hugging Face cache, then omits the caption while retaining the structured report. Specialist checkpoints are separately required for trained object recognition; without them, band-rule results are marked preliminary and are not presented as model confidence.
+
 ### 2. Clone the Repository
 ```bash
 git clone https://github.com/rajdeep1022/SatQuery-AI.git
@@ -157,6 +171,7 @@ cd FRONTEND
 npm run dev
 ```
 *Frontend dev server starts on `http://localhost:5173` with automatic API proxying.*
+The local dev server connects to `http://127.0.0.1:8000` by default; set `VITE_API_URL` in `FRONTEND/.env` to override it.
 
 #### Option B: Access the Web Console
 Open your web browser and navigate to:

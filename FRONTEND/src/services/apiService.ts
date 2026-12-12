@@ -54,6 +54,8 @@ export interface BackendSample {
   path: string;
   url: string;
   preview_url?: string;
+  width?: number | null;
+  height?: number | null;
 }
 
 export type SatelliteSample = BackendSample;
@@ -62,6 +64,8 @@ export interface AnalyzeParams {
   queryText: string;
   imagePath?: string;
   secondaryImagePath?: string;
+  primaryTimestamp?: string;
+  secondaryTimestamp?: string;
   file?: File;
   secondaryFile?: File;
   confidenceThreshold?: number;
@@ -79,24 +83,90 @@ export interface AnalyzeResult {
     coverage_percentage: number;
     area_hectares: number;
     mean_probability: number;
+    sensor_info?: string;
+    specialist_metadata?: {
+      weights_loaded?: boolean;
+      georeferencing_available?: boolean;
+      class_distribution?: Record<string, number>;
+      change_comparison_requested?: boolean;
+      comparison_available?: boolean;
+      comparison_ground_scale_available?: boolean;
+      comparison_limitation?: string;
+      comparison_alignment?: {
+        status?: string;
+        method?: string;
+        reason?: string;
+      };
+      acquisition_dates?: Array<string | null>;
+      comparison_regions?: Array<Record<string, unknown>>;
+      change_insights?: Array<{
+        category: string;
+        title: string;
+        status: string;
+        summary: string;
+      }>;
+      vlm_visual_understanding?: {
+        used?: boolean;
+        provider?: string;
+        model?: string;
+        images_passed?: number;
+        visual_summary?: string;
+      };
+      reliability_assessment?: {
+        level?: string;
+        label?: string;
+        spatial_aligned?: boolean;
+        adjacent_tiles?: boolean;
+        classification_reliable?: boolean;
+        checks?: Array<{ name: string; status?: string; detail: string }>;
+      };
+      image_appearance_summaries?: Array<{
+        totals?: {
+          dark_green_percentage?: number;
+          bright_green_percentage?: number;
+          tan_brown_percentage?: number;
+        };
+      } | null>;
+      tile_adjacency?: { adjacent?: boolean; relationship?: string; correlation?: number };
+    };
+    mistral_status?: {
+      provider?: string;
+      model?: string;
+      active?: boolean;
+      http_status?: number;
+      error?: string;
+    };
     bounding_boxes: Array<{
       id: string;
-      box_2d: [number, number, number, number];
       label: string;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      color: string;
       confidence: number;
       area_hectares: number;
+      pixel_box?: [number, number, number, number];
+      source?: 'imageA' | 'imageB';
     }>;
   };
   bounding_boxes: Array<{
     id: string;
-    box_2d: [number, number, number, number];
     label: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    color: string;
     confidence: number;
     area_hectares: number;
+    pixel_box?: [number, number, number, number];
+    source?: 'imageA' | 'imageB';
   }>;
   audit_trace: {
     trace_id: string;
     timestamp: string;
+    controller_model: string;
     specialist_model: string;
     verdict: string;
     execution_time_ms: number;
@@ -115,6 +185,7 @@ export interface AnalyzeResult {
     mask_url?: string;
     heatmap_url?: string;
     overlay_url?: string;
+    mosaic_url?: string;
     geojson_url?: string;
     report_json_url?: string;
     report_markdown_url?: string;
@@ -152,7 +223,7 @@ export interface ServerReport {
   date: string;
   task: string;
   confidence: number;
-  confidenceLevel: 'High' | 'Medium' | 'Low';
+  confidenceLevel: 'High' | 'Medium' | 'Low' | 'Preliminary';
   answer: string;
   modelsUsed: string[];
   executionTime: string;
@@ -317,6 +388,8 @@ export class SatQueryApiService {
     relative_path?: string;
     folder?: string;
     size_bytes: number;
+    width?: number | null;
+    height?: number | null;
     path: string;
     url: string;
     preview_url?: string;
@@ -345,6 +418,10 @@ export class SatQueryApiService {
     preview_url?: string;
     original_name?: string;
     file_size_bytes?: number;
+    width?: number | null;
+    height?: number | null;
+    has_georeferencing?: boolean | null;
+    acquisition_datetime?: string | null;
   }> {
     const formData = new FormData();
     formData.append('file', file);
@@ -388,9 +465,16 @@ export class SatQueryApiService {
       formData.append('secondary_image_path', params.secondaryImagePath);
     }
 
+    if (params.primaryTimestamp && params.primaryTimestamp !== 'Not recorded') {
+      formData.append('primary_timestamp', params.primaryTimestamp);
+    }
+    if (params.secondaryTimestamp && params.secondaryTimestamp !== 'Not recorded') {
+      formData.append('secondary_timestamp', params.secondaryTimestamp);
+    }
+
     const executeFetch = async (): Promise<Response> => {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 90000); // 90s timeout
+      const timeoutId = setTimeout(() => controller.abort(), 120000); // 120s timeout
       try {
         const response = await fetch(this.getFullUrl('/api/analyze'), {
           method: 'POST',
@@ -402,7 +486,7 @@ export class SatQueryApiService {
       } catch (err: any) {
         clearTimeout(timeoutId);
         if (err.name === 'AbortError') {
-          throw new Error('Analysis timed out after 90 seconds. The satellite image scene may be too large or the server is processing another heavy query.');
+          throw new Error('Analysis timed out after 120 seconds. The satellite image scene may be too large or the server is processing another heavy query.');
         }
         throw err;
       }

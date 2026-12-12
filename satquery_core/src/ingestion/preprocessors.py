@@ -313,9 +313,11 @@ class PreprocessorDispatcher:
             Calibrated GeoTIFFData ready for physics indexing and neural backbones.
         """
         if modality is None:
-            # Failsafe: Check filename first (supports 3-band Pseudo-RGB SAR rasters)
+            # Failsafe: Check filename first (supports index maps and 3-band Pseudo-RGB SAR rasters)
             fn_lower = str(geotiff.file_path or "").lower()
-            if any(k in fn_lower for k in ["s1", "sar", "grd", "vv", "vh"]):
+            if any(k in fn_lower for k in ["ndvi", "ndwi", "evi", "rgb"]):
+                modality = "optical"
+            elif any(k in fn_lower for k in ["s1", "sar", "grd", "vv", "vh"]):
                 modality = "sar"
             else:
                 # Heuristic: Sentinel-1 / EOS-04 typically has 1 or 2 channels (VV, VH)

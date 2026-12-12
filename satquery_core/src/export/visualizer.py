@@ -73,6 +73,7 @@ class ArtifactVisualizer:
         output_path: Union[str, Path],
         title: str = "Probability Heatmap",
         colormap: str = "turbo",
+        colorbar_label: str = "Confidence / Probability Score",
     ) -> str:
         """
         Save normalized probability / confidence heatmap with colorbar scale and percentage coverage.
@@ -95,7 +96,7 @@ class ArtifactVisualizer:
 
         # Colorbar
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-        cbar.set_label("Confidence / Probability Score", fontsize=10)
+        cbar.set_label(colorbar_label, fontsize=10)
         cbar.ax.tick_params(labelsize=9)
 
         fig.tight_layout()
@@ -160,7 +161,7 @@ class ArtifactVisualizer:
         prob_map: np.ndarray,
         output_path: Union[str, Path],
         label_text: str = "Detection",
-        confidence: float = 0.50,
+        confidence: Optional[float] = 0.50,
         area_ha: float = 0.0,
         coverage_pct: float = 0.0,
     ) -> str:
@@ -191,9 +192,10 @@ class ArtifactVisualizer:
         boxes = cls.extract_bounding_boxes(
             binary_mask=binary_mask,
             label_text=label_text,
-            confidence=confidence,
+            confidence=confidence or 0.0,
             prob_map=prob_map,
             max_boxes=6,
+            show_confidence=confidence is not None,
         )
 
         # Draw crisp bounding boxes and localized label tags
@@ -224,7 +226,11 @@ class ArtifactVisualizer:
         hud_draw = ImageDraw.Draw(hud)
 
         hud_text_left = f"SATQUERY AI | CLASS: {label_text.upper()} | EXTENT: {area_ha:.2f} ha ({coverage_pct:.1f}%)"
-        hud_text_right = f"CONF: {confidence * 100.0:.1f}% | CRS: {primary_geotiff.crs}"
+        hud_text_right = (
+            f"CONF: {confidence * 100.0:.1f}% | CRS: {primary_geotiff.crs}"
+            if confidence is not None
+            else f"PRELIMINARY BAND ESTIMATE | CRS: {primary_geotiff.crs}"
+        )
 
         hud_draw.text((12, 6), hud_text_left, fill=(255, 255, 255))
         hud_draw.text((12, 22), hud_text_right, fill=(148, 163, 184))
@@ -238,6 +244,82 @@ class ArtifactVisualizer:
         return str(out_path)
 
     @classmethod
+    def save_adjacent_mosaic(
+        cls,
+        primary_geotiff: GeoTIFFData,
+        secondary_geotiff: GeoTIFFData,
+        output_path: Union[str, Path],
+        relationship: str = "horizontal_left_to_right",
+        correlation: Optional[float] = None,
+    ) -> str:
+        """
+        Render a seam-verified mosaic preview when two unreferenced tiles sit side-by-side
+        rather than overlapping over the same location.
+        """
+        out_path = Path(output_path).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def to_rgb_u8(raster: GeoTIFFData) -> np.ndarray:
+            dtype_str = str(raster.metadata.get("dtype", raster.array.dtype)).lower()
+            if raster.count == 3 and dtype_str in {"uint8", "byte", "|u1", "u1"}:
+                arr = np.moveaxis(raster.array, 0, -1)
+                return np.clip(arr, 0, 255).astype(np.uint8)
+            return cls.extract_rgb_background(raster)
+
+        rgb1 = to_rgb_u8(primary_geotiff)
+        rgb2 = to_rgb_u8(secondary_geotiff)
+
+        if relationship == "horizontal_right_to_left":
+            left_img, right_img = rgb2, rgb1
+            left_lbl, right_lbl = "Image 2 (Left Tile)", "Image 1 (Right Tile)"
+            stitched = np.concatenate([left_img, right_img], axis=1)
+            seam_x = left_img.shape[1]
+            vertical_seam = True
+        elif relationship == "vertical_top_to_bottom":
+            top_img, bot_img = rgb1, rgb2
+            left_lbl, right_lbl = "Image 1 (Top Tile)", "Image 2 (Bottom Tile)"
+            stitched = np.concatenate([top_img, bot_img], axis=0)
+            seam_y = top_img.shape[0]
+            vertical_seam = False
+        elif relationship == "vertical_bottom_to_top":
+            top_img, bot_img = rgb2, rgb1
+            left_lbl, right_lbl = "Image 2 (Top Tile)", "Image 1 (Bottom Tile)"
+            stitched = np.concatenate([top_img, bot_img], axis=0)
+            seam_y = top_img.shape[0]
+            vertical_seam = False
+        else:
+            left_lbl, right_lbl = "Image 1 (Left Tile)", "Image 2 (Right Tile)"
+            stitched = np.concatenate([rgb1, rgb2], axis=1)
+            seam_x = rgb1.shape[1]
+            vertical_seam = True
+
+        canvas = Image.fromarray(stitched, mode="RGB").convert("RGBA")
+        draw = ImageDraw.Draw(canvas)
+        w, h = canvas.size
+
+        if vertical_seam:
+            for y in range(0, h, 14):
+                draw.line([(seam_x, y), (seam_x, min(h, y + 7))], fill=(56, 189, 248, 230), width=2)
+        else:
+            for x in range(0, w, 14):
+                draw.line([(x, seam_y), (min(w, x + 7), seam_y)], fill=(56, 189, 248, 230), width=2)
+
+        seam_text = (
+            f"Continuous Tile Seam (r={correlation:.2f})"
+            if correlation is not None
+            else "Continuous Tile Seam"
+        )
+        banner = Image.new("RGBA", (w, 30), (15, 23, 42, 210))
+        bdraw = ImageDraw.Draw(banner)
+        bdraw.text((10, 8), left_lbl, fill=(226, 232, 240))
+        bdraw.text((max(10, w // 2 - 90), 8), seam_text, fill=(56, 189, 248))
+        bdraw.text((max(10, w - 150), 8), right_lbl, fill=(226, 232, 240))
+        canvas.paste(banner, (0, 0), banner)
+
+        canvas.convert("RGB").save(out_path, format="PNG", optimize=True)
+        return str(out_path)
+
+    @classmethod
     def extract_bounding_boxes(
         cls,
         binary_mask: np.ndarray,
@@ -246,6 +328,8 @@ class ArtifactVisualizer:
         prob_map: Optional[np.ndarray] = None,
         max_boxes: int = 6,
         min_pixels: int = 120,
+        show_confidence: bool = True,
+        pixel_area_hectares: float = 0.01,
     ) -> List[Dict[str, Any]]:
         """
         Extract precise, localized bounding boxes for grounded target regions.
@@ -385,8 +469,7 @@ class ArtifactVisualizer:
             horiz = "Western" if center_x < 0.35 else "Eastern" if center_x > 0.65 else "Central"
             sector = f"{vert}-{horiz}" if vert != horiz else vert
 
-            # Estimated hectares (assuming standard 10m pixel = 0.01 ha)
-            box_ha = round(cnt * 0.01, 2)
+            box_ha = round(cnt * pixel_area_hectares, 2)
 
             # Composite ranking score: higher confidence, larger salient mass, higher solidity
             score = box_conf * (cnt ** 0.5) * (0.6 + 0.4 * min(1.0, solidity))
@@ -453,7 +536,11 @@ class ArtifactVisualizer:
             bh = b["box_h"]
             final_boxes.append({
                 "id": f"bb-{rank}",
-                "label": f"{label_text.title()} ({b['confidence']}%)",
+                "label": (
+                    f"{label_text.title()} ({b['confidence']}%)"
+                    if show_confidence
+                    else label_text.title()
+                ),
                 "sector": b["sector"],
                 "pixel_box": [cmin, rmin, cmax, rmax],
                 "pixel_count": b["pixel_count"],

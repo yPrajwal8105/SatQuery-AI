@@ -144,6 +144,7 @@ export type AnalysisTaskType =
   | 'captioning' 
   | 'grounding' 
   | 'change-analysis' 
+  | 'change_detection'
   | 'change-vqa' 
   | 'optical-sar';
 
@@ -163,6 +164,7 @@ export interface UploadedImageMeta {
   validationStatus: 'Valid Satellite Image' | 'Valid Radar Image' | 'Valid Image' | 'Valid GeoTIFF' | 'Valid SAR C-Band' | 'Valid Benchmark Image' | 'Error' | string;
   previewVisual?: string;
   previewUrl?: string;
+  hasGeoreferencing?: boolean;
   fileObject?: File;
   serverPath?: string;
 }
@@ -183,7 +185,7 @@ export interface AnalysisResultData {
   mode: ImageAnalysisMode;
   answer: string;
   confidence: number;
-  confidenceLevel: 'High' | 'Medium' | 'Low';
+  confidenceLevel: 'High' | 'Medium' | 'Low' | 'Preliminary';
   timestamp: string;
   modelsUsed: string[];
   executionSummary: {
@@ -197,9 +199,53 @@ export interface AnalysisResultData {
   };
   evidence: {
     type: AnalysisTaskType;
+    comparisonAvailable?: boolean;
+    comparisonStatus?: string;
+    comparisonMethod?: string;
+    mosaic?: { visual: string; label: string; legend?: string };
+    reliability?: {
+      level?: string;
+      label?: string;
+      spatialAligned?: boolean;
+      adjacentTiles?: boolean;
+      classificationReliable?: boolean;
+      checks?: Array<{ name: string; status?: string; detail: string }>;
+    };
+    comparisonRegions?: Array<{
+      id?: string;
+      position: string;
+      image1_observation: string;
+      image2_observation: string;
+      visible_difference: string;
+      possible_interpretation?: string;
+      interpretable_as_ground_change?: boolean;
+      image1_tones?: { dark_green?: number; bright_green?: number; tan_brown?: number };
+      image2_tones?: { dark_green?: number; bright_green?: number; tan_brown?: number };
+      image1_crop?: string;
+      image2_crop?: string;
+    }>;
+    changeInsights?: Array<{
+      category: string;
+      title: string;
+      status: string;
+      summary: string;
+    }>;
+    vlmVisualUnderstanding?: {
+      used?: boolean;
+      provider?: string;
+      model?: string;
+      images_passed?: number;
+      visual_summary?: string;
+    };
+    appearanceComparison?: {
+      image1?: { dark_green?: number; bright_green?: number; tan_brown?: number };
+      image2?: { dark_green?: number; bright_green?: number; tan_brown?: number };
+      classificationReliable?: boolean;
+    };
     imageA?: { visual: string; label: string; date?: string; bounds?: string };
     imageB?: { visual: string; label: string; date?: string; bounds?: string };
     changeMap?: { visual: string; label: string; legend?: string };
+    heatmap?: { visual: string; label: string; legend?: string };
     fusedResult?: { visual: string; label: string; details?: string };
     boundingBoxes?: Array<{
       id: string;
@@ -210,8 +256,9 @@ export interface AnalysisResultData {
       height: number;
       color: string;
       confidence: number;
+      source?: 'imageA' | 'imageB';
     }>;
-    stats?: Array<{ label: string; value: string; delta?: string }>;
+    stats?: Array<{ label: string; value: string; delta?: string; ratio?: number }>;
   };
   artifacts?: Record<string, string>;
   urls?: Record<string, string>;
@@ -244,6 +291,7 @@ export interface ReportItem {
   executionTime: string;
   status: 'Archived' | 'Generated';
   inputSummary: string;
+  confidenceLevel?: AnalysisResultData['confidenceLevel'];
   evidenceVisual?: string;
   tags: string[];
   fullAnalysis?: AnalysisResultData;

@@ -49,50 +49,64 @@ class ReportGenerator:
         audit = report_data.get("audit_trace", {})
         artifacts = report_data.get("artifacts", {})
         physics_checks = audit.get("physics_checks", [])
+        specialist_metadata = stats.get("specialist_metadata", {})
+        weights_loaded = specialist_metadata.get("weights_loaded", False)
 
         verdict = audit.get("verdict", "UNVERIFIED")
-        verdict_badge = {
-            "VERIFIED": "🟢 **VERIFIED (Physically & Spectrally Grounded)**",
-            "PARTIAL": "🟡 **PARTIAL AGREEMENT (Review Recommended)**",
-            "REJECTED": "🔴 **REJECTED (Radiometric Inconsistency)**",
+        verdict_badge = "🟡 **PRELIMINARY (No trained specialist weights loaded)**" if not weights_loaded else {
+            "VERIFIED": "🟢 **CHECKS PASSED (surface type is not confirmed)**",
+            "PARTIAL": "🟡 **MIXED CHECKS (review recommended)**",
+            "REJECTED": "🔴 **CHECKS DID NOT SUPPORT THIS CANDIDATE**",
         }.get(verdict, f"⚪ **{verdict}**")
 
         lines = [
-            f"# SatQuery AI — Geospatial Analysis & Forensic Audit Report",
+            f"# SatQuery AI — Satellite Image Explanation",
             f"",
             f"**Report ID:** `{meta.get('report_id', 'N/A')}`  ",
             f"**Generated:** {meta.get('timestamp', datetime.now(timezone.utc).isoformat())}  ",
-            f"**Physics Grounding Verdict:** {verdict_badge}  ",
+            f"**Signal-check status:** {verdict_badge}  ",
             f"",
             f"---",
             f"",
             f"## 1. Executive Summary",
             f"",
-            f"> {report_data.get('summary_text', 'No summary generated.')}",
+            f"{report_data.get('summary_text', 'No summary generated.')}",
             f"",
             f"- **User Query:** \"{report_data.get('query_text', '')}\"",
             f"- **Routed Task Specialization:** `{report_data.get('task_type', '')}`",
-            f"- **Agentic Controller Decoder:** `{audit.get('controller_model', 'Qwen/Qwen3-VL-7B-Instruct (LoRA: aanandmodi/satquery-qwen3vl-bigearthnet-txt-lora)')}`",
-            f"- **Deep Learning Specialist Backbone:** `{audit.get('specialist_model', '')}`",
+            f"- **Report generator:** `{audit.get('controller_model', 'Not recorded')}`",
+            (
+                f"- **Deep Learning Specialist Backbone:** `{audit.get('specialist_model', '')}`"
+                if weights_loaded
+                else f"- **Configured specialist (not loaded):** `{audit.get('specialist_model', '')}`"
+            ),
             f"- **Execution Latency:** {audit.get('execution_time_ms', 0):.1f} ms",
             f"",
             f"---",
             f"",
-            f"## 2. Quantitative Spatial Analytics",
+            f"## 2. Technical Details: Measurements",
             f"",
             f"| Metric | Value | Description |",
             f"| :--- | :--- | :--- |",
-            f"| **Identified Target Class** | `{stats.get('specialist_metadata', {}).get('target_class', 'Target Entity')}` | Primary classified entity |",
+            f"| **Identified Target Class** | `{specialist_metadata.get('target_class', 'Target Entity')}` | Primary classified entity |",
             f"| **Delineated Extent** | **{stats.get('area_hectares', 0.0):.2f} ha** | Total surface footprint area in hectares |",
             f"| **Pixel Detection Count** | **{stats.get('detected_pixel_count', 0):,} px** | Detected raster pixel count |",
             f"| **Scene Coverage** | **{stats.get('coverage_percentage', 0.0):.2f}%** | Percentage of overall satellite observation |",
-            f"| **Mean Model Confidence** | **{stats.get('mean_probability', 0.0) * 100.0:.1f}%** | Mean posterior probability across detections |",
+            (
+                f"| **Mean Model Confidence** | **{stats.get('mean_probability', 0.0) * 100.0:.1f}%** | Model score, not certainty |"
+                if weights_loaded
+                else "| **Analysis Method** | **Preliminary band-based estimate** | No trained specialist checkpoint was loaded |"
+            ),
             f"",
             f"---",
             f"",
-            f"## 3. Deterministic Physics Grounding Audit",
+            f"## 3. Technical Details: Signal Checks",
             f"",
-            f"Deterministic optical and SAR radiometric indices were computed to cross-examine neural activations:",
+            (
+                "Signal checks assess whether measured image values fit selected physical ranges; they do not prove a land-cover type:"
+                if weights_loaded
+                else "Signal checks provide limited supporting evidence; no trained specialist was available, and they do not prove a land-cover type:"
+            ),
             f"",
         ]
 
@@ -107,7 +121,7 @@ class ReportGenerator:
                 mean_val = chk.get("mean_value", 0.0)
                 min_v = chk.get("min_value", 0.0)
                 max_v = chk.get("max_value", 0.0)
-                note = chk.get("discrepancy_note") or "Aligned with physical reflectance model"
+                note = chk.get("discrepancy_note") or "No additional note recorded"
                 lines.append(
                     f"| **{chk.get('index_name', 'Index')}** | {status_str} | {cov:.1f}% | {mean_val:.3f} | [{min_v:.3f}, {max_v:.3f}] | {note} |"
                 )

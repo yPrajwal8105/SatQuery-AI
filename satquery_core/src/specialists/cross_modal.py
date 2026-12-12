@@ -5,6 +5,7 @@ with 2 Sentinel-1/EOS-04 SAR polarimetric backscatter channels.
 """
 
 from pathlib import Path
+import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -13,6 +14,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from satquery_core.src.ingestion.geotiff_loader import GeoTIFFData
+
+
+logger = logging.getLogger(__name__)
 
 
 class PatchEmbed14Ch(nn.Module):
@@ -222,11 +226,17 @@ class CrossModalSpecialist:
             num_heads=8,
         ).to(self.device)
 
+        self.weights_loaded = False
         if checkpoint_path is not None:
             chk = Path(checkpoint_path)
             if chk.exists():
                 state_dict = torch.load(chk, map_location=self.device)
                 self.model.load_state_dict(state_dict)
+                self.weights_loaded = True
+            else:
+                logger.warning("Fusion specialist checkpoint not found at %s; using physical checks only.", chk)
+        else:
+            logger.warning("No fusion specialist checkpoint configured; using physical checks only.")
 
         self.model.eval()
 
@@ -281,21 +291,22 @@ class CrossModalSpecialist:
         accum_logits = np.zeros((self.num_classes, height, width), dtype=np.float32)
         count_map = np.zeros((height, width), dtype=np.float32)
 
-        with torch.inference_mode():
-            for r in range(0, height, stride):
-                r_end = min(r + tile_size, height)
-                r_start = max(0, r_end - tile_size)
+        if self.weights_loaded:
+            with torch.inference_mode():
+                for r in range(0, height, stride):
+                    r_end = min(r + tile_size, height)
+                    r_start = max(0, r_end - tile_size)
 
-                for c in range(0, width, stride):
-                    c_end = min(c + tile_size, width)
-                    c_start = max(0, c_end - tile_size)
+                    for c in range(0, width, stride):
+                        c_end = min(c + tile_size, width)
+                        c_start = max(0, c_end - tile_size)
 
-                    tile = eval_fused[:, r_start:r_end, c_start:c_end]
-                    tensor = torch.from_numpy(tile).unsqueeze(0).to(self.device)
+                        tile = eval_fused[:, r_start:r_end, c_start:c_end]
+                        tensor = torch.from_numpy(tile).unsqueeze(0).to(self.device)
 
-                    logits = self.model(tensor).squeeze(0).cpu().numpy()
-                    accum_logits[:, r_start:r_end, c_start:c_end] += logits
-                    count_map[r_start:r_end, c_start:c_end] += 1.0
+                        logits = self.model(tensor).squeeze(0).cpu().numpy()
+                        accum_logits[:, r_start:r_end, c_start:c_end] += logits
+                        count_map[r_start:r_end, c_start:c_end] += 1.0
 
         count_map = np.maximum(count_map, 1.0)
         accum_logits /= count_map
@@ -333,8 +344,11 @@ class CrossModalSpecialist:
                         break
 
         target_prob = probs[target_idx]
-        neural_norm = target_prob / (np.percentile(target_prob, 92) + 1e-6)
-        neural_norm = np.clip(neural_norm, 0.0, 1.0)
+        if self.weights_loaded:
+            neural_norm = target_prob / (np.percentile(target_prob, 92) + 1e-6)
+            neural_norm = np.clip(neural_norm, 0.0, 1.0)
+        else:
+            neural_norm = np.zeros((orig_height, orig_width), dtype=np.float32)
 
         # Grounding with joint physical radiometric prior for multimodal Earth observation
         target_name = self.class_names[target_idx]
@@ -359,6 +373,13 @@ class CrossModalSpecialist:
 
             if sar_geotiff is not None and sar_geotiff.count >= 1:
                 b1 = sar_geotiff.get_band(1)
+                if b1.shape != opt_prob.shape:
+                    b1 = torch.nn.functional.interpolate(
+                        torch.from_numpy(b1.astype(np.float32)).unsqueeze(0).unsqueeze(0),
+                        size=opt_prob.shape,
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0).squeeze(0).numpy()
                 # SAR specular water returns low backscatter (< -16 dB)
                 sar_prob = 1.0 / (1.0 + np.exp(np.clip(0.40 * (b1 + 16.0), -50.0, 50.0)))
                 joint_physical = 0.5 * opt_prob + 0.5 * sar_prob
@@ -374,15 +395,25 @@ class CrossModalSpecialist:
                 r = optical_geotiff.get_band(1).astype(np.float32)
                 g = optical_geotiff.get_band(2).astype(np.float32)
                 b = optical_geotiff.get_band(3).astype(np.float32)
-                rgb_mean = (r + g + b) / 3.0
-                thresh = 0.22 if np.max(rgb_mean) <= 1.0 else 55.0
-                scale = 12.0 if np.max(rgb_mean) <= 1.0 else 0.05
-                opt_prob = 1.0 / (1.0 + np.exp(np.clip(-scale * (rgb_mean - thresh), -50.0, 50.0)))
+                scale_div = 255.0 if max(float(np.max(r)), float(np.max(g)), float(np.max(b))) > 1.5 else 1.0
+                rn, gn, bn = r / scale_div, g / scale_div, b / scale_div
+                bright_n = (rn + gn + bn) / 3.0
+                exg = 2.0 * gn - rn - bn
+                neutral_tint = np.abs(rn - bn) < 0.08
+                raw_opt = 1.0 / (1.0 + np.exp(np.clip(-14.0 * (bright_n - 0.46), -50.0, 50.0)))
+                opt_prob = np.where(neutral_tint & (exg <= 0.012), raw_opt, 0.08).astype(np.float32)
             else:
                 opt_prob = neural_norm
 
             if sar_geotiff is not None and sar_geotiff.count >= 1:
                 sb1 = sar_geotiff.get_band(1).astype(np.float32)
+                if sb1.shape != opt_prob.shape:
+                    sb1 = torch.nn.functional.interpolate(
+                        torch.from_numpy(sb1).unsqueeze(0).unsqueeze(0),
+                        size=opt_prob.shape,
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0).squeeze(0).numpy()
                 # High SAR double bounce from urban structures (> -13 dB)
                 sar_prob = 1.0 / (1.0 + np.exp(np.clip(-0.45 * (sb1 + 13.0), -50.0, 50.0)))
                 joint_physical = 0.5 * opt_prob + 0.5 * sar_prob
@@ -420,8 +451,55 @@ class CrossModalSpecialist:
         binary_mask = target_prob >= confidence_threshold
 
         detected_count = int(np.sum(binary_mask))
-        total_pixels = int(height * width)
+        total_pixels = int(target_prob.shape[0] * target_prob.shape[1])
         mean_conf = float(np.mean(target_prob[binary_mask])) if detected_count > 0 else float(np.mean(target_prob))
+
+        # Estimate multi-class appearance distribution across the aligned 14ch stack
+        if optical_geotiff.count >= 8:
+            g_arr = optical_geotiff.get_band(3).astype(np.float32)
+            r_arr = optical_geotiff.get_band(4).astype(np.float32)
+            nir_arr = optical_geotiff.get_band(8).astype(np.float32)
+            ndwi_est = (g_arr - nir_arr) / (g_arr + nir_arr + 1e-6)
+            ndvi_est = (nir_arr - r_arr) / (nir_arr + r_arr + 1e-6)
+            water_m = ndwi_est > 0.05
+            veg_m = (~water_m) & (ndvi_est > 0.25)
+        elif optical_geotiff.count >= 3:
+            r_arr = optical_geotiff.get_band(1).astype(np.float32)
+            g_arr = optical_geotiff.get_band(2).astype(np.float32)
+            b_arr = optical_geotiff.get_band(3).astype(np.float32)
+            scale_d = 255.0 if np.max(g_arr) > 1.5 else 1.0
+            rn, gn, bn = r_arr / scale_d, g_arr / scale_d, b_arr / scale_d
+            water_m = ((bn - rn) / (bn + rn + 1e-6) > 0.06) & (bn > rn)
+            veg_m = (~water_m) & (gn >= rn) & ((2.0 * gn - rn - bn) > 0.015)
+        else:
+            water_m = np.zeros(target_prob.shape, dtype=bool)
+            veg_m = np.zeros(target_prob.shape, dtype=bool)
+
+        if sar_geotiff is not None and sar_geotiff.count >= 1:
+            sb_est = sar_geotiff.get_band(1).astype(np.float32)
+            if sb_est.shape != target_prob.shape:
+                sb_est = torch.nn.functional.interpolate(
+                    torch.from_numpy(sb_est).unsqueeze(0).unsqueeze(0),
+                    size=target_prob.shape,
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(0).squeeze(0).numpy()
+            if optical_geotiff.count >= 8:
+                water_m = water_m | (sb_est < -17.5)
+            urban_m = (~water_m) & (~veg_m) & (sb_est > -11.5)
+        else:
+            urban_m = np.zeros(target_prob.shape, dtype=bool)
+
+        water_pct = round(float(np.mean(water_m)) * 100.0, 1)
+        veg_pct = round(float(np.mean(veg_m)) * 100.0, 1)
+        urban_pct = round(float(np.mean(urban_m)) * 100.0, 1)
+        other_pct = round(max(0.0, 100.0 - (water_pct + veg_pct + urban_pct)), 1)
+        class_distribution = {
+            "clean_water": water_pct,
+            "built_up_settlement": urban_pct,
+            "vegetation": veg_pct,
+            "bare_or_background": other_pct,
+        }
 
         metadata = {
             "specialist": self.model_identifier,
@@ -429,10 +507,13 @@ class CrossModalSpecialist:
             "architecture": self.ARCHITECTURE_NAME,
             "fusion_channels": 14,
             "target_class": self.class_names[target_idx],
+            "class_distribution": class_distribution,
             "detected_pixel_count": detected_count,
             "total_pixels": total_pixels,
             "area_percentage": float(np.round((detected_count / total_pixels) * 100.0, 2)),
             "mean_confidence": float(round(mean_conf, 3)),
+            "weights_loaded": self.weights_loaded,
+            "analysis_method": "trained_model_and_physical_checks" if self.weights_loaded else "physical_checks_only",
         }
 
         return target_prob, binary_mask, metadata
@@ -456,26 +537,33 @@ class CrossModalSpecialist:
             fused[13] = -19.0  # Default VH dB
             return fused
 
-        # Align dimensions
-        min_h = min(optical_geotiff.height, sar_geotiff.height)
-        min_w = min(optical_geotiff.width, sar_geotiff.width)
-
-        opt_cropped = optical_geotiff.array[:, :min_h, :min_w]
-        sar_cropped = sar_geotiff.array[:, :min_h, :min_w]
+        # Align SAR dimensions to optical grid so optical-first spatial masks stay aligned
+        target_h, target_w = optical_geotiff.height, optical_geotiff.width
+        opt_cropped = optical_geotiff.array
+        sar_arr = sar_geotiff.array.astype(np.float32)
+        if sar_geotiff.height != target_h or sar_geotiff.width != target_w:
+            sar_resized = torch.nn.functional.interpolate(
+                torch.from_numpy(sar_arr).unsqueeze(0),
+                size=(target_h, target_w),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0).numpy()
+        else:
+            sar_resized = sar_arr
 
         # Ensure 12 optical channels
         if opt_cropped.shape[0] < 12:
-            opt_12 = np.zeros((12, min_h, min_w), dtype=np.float32)
+            opt_12 = np.zeros((12, target_h, target_w), dtype=np.float32)
             opt_12[:opt_cropped.shape[0]] = opt_cropped
         else:
             opt_12 = opt_cropped[:12]
 
         # Ensure 2 SAR channels
-        if sar_cropped.shape[0] < 2:
-            sar_2 = np.zeros((2, min_h, min_w), dtype=np.float32)
-            sar_2[:sar_cropped.shape[0]] = sar_cropped
+        if sar_resized.shape[0] < 2:
+            sar_2 = np.zeros((2, target_h, target_w), dtype=np.float32)
+            sar_2[:sar_resized.shape[0]] = sar_resized
         else:
-            sar_2 = sar_cropped[:2]
+            sar_2 = sar_resized[:2]
 
         # Concatenate along channel dimension: 12 + 2 = 14 channels
         fused = np.concatenate([opt_12, sar_2], axis=0).astype(np.float32)
