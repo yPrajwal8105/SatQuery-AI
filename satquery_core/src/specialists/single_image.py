@@ -320,7 +320,7 @@ class SingleImageSpecialist:
                 b_nir = None
                 has_nir = False
 
-            elif has_nir and b_nir is not None:
+            if has_nir and b_nir is not None:
                 ndwi_map = (b_green - b_nir) / (b_green + b_nir + 1e-6)
                 ndvi_map = (b_nir - b_red) / (b_nir + b_red + 1e-6)
                 thresh_red = 0.12 if np.max(b_red) <= 1.0 else 30.0

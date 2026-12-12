@@ -34,12 +34,49 @@ class DetailedReportTests(unittest.TestCase):
         )
 
     def test_visual_caption_prompt_excludes_measurements_and_land_cover_claims(self) -> None:
-        prompt = SatQueryEngine._build_visual_caption_prompt().lower()
+        prompt = SatQueryEngine._build_multimodal_scene_prompt(
+            TaskType.SINGLE_IMAGE_OPTICAL
+        ).lower()
 
-        self.assertIn("colors, shapes, textures", prompt)
-        self.assertIn("do not identify crops, water, buildings", prompt)
-        self.assertIn("do not give numbers, measurements", prompt)
+        self.assertIn("dominant colors and textures", prompt)
+        self.assertIn("where the main patterns appear", prompt)
+        self.assertIn("be specific to this image", prompt)
+        self.assertIn("do not infer land-cover types from color alone", prompt)
+        self.assertIn("do not include numbers, measurements", prompt)
         self.assertIn("return only the visual description", prompt)
+
+    def test_single_image_without_map_scale_reports_pixel_coverage_not_hectares(self) -> None:
+        decoder = object.__new__(AgenticControllerDecoder)
+        report = decoder.synthesize_vlm_answer(
+            query="Describe this image.",
+            task_type=TaskType.SINGLE_IMAGE_OPTICAL,
+            statistics={
+                "specialist_metadata": {
+                    "target_class": "barren",
+                    "georeferencing_available": False,
+                },
+                "detected_pixel_count": 472,
+                "total_pixels": 1000,
+                "area_hectares": 0.0,
+                "coverage_percentage": 47.2,
+                "ground_metrics": {"georeferencing_available": False},
+                "sensor_info": {"easy_name": "STANDARD_RGB"},
+                "valid_data_stats": {},
+                "physics_gatekeeper": {},
+                "bounding_boxes": [],
+            },
+            audit=SimpleNamespace(
+                physics_checks=[],
+                verdict="UNVERIFIED",
+                execution_time_ms=12.5,
+                input_shapes={"primary_raw": [3, 32, 32]},
+            ),
+        ).split("## Technical Details", 1)[0]
+
+        self.assertIn("472 of 1,000 pixels (47.2% of the image)", report)
+        self.assertIn("ground-area estimate is unavailable", report)
+        self.assertNotIn("hectares", report)
+        self.assertNotIn("square metres", report)
 
     def test_vlm_preview_preserves_uint8_rgb_brightness(self) -> None:
         rgb = np.zeros((3, 5, 6), dtype=np.uint8)

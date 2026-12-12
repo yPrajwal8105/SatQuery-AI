@@ -888,8 +888,11 @@ class AgenticControllerDecoder:
         resolution_y = ground_m.get("resolution_y_meters")
         has_ground_scale = ground_m.get(
             "georeferencing_available",
-            spec_meta.get("georeferencing_available", True),
-        ) is not False
+            spec_meta.get(
+                "georeferencing_available",
+                area_sqkm is not None or (resolution_x is not None and resolution_y is not None),
+            ),
+        ) is True
         weights_loaded = spec_meta.get("weights_loaded") is True
         is_change = (
             bool(spec_meta.get("is_cdvqa"))
@@ -1322,11 +1325,18 @@ class AgenticControllerDecoder:
                 "image only, not a difference between dates."
             )
             if pixel_count > 0:
-                lines.append(
-                    f"- The single-image candidate area is about {display_area(area_ha)} hectares "
-                    f"({area_ha * 10_000:,.0f} square metres), covering about "
-                    f"{display_percent(cov_pct)}% of this image."
-                )
+                if has_ground_scale:
+                    lines.append(
+                        f"- The single-image candidate area is about {display_area(area_ha)} hectares "
+                        f"({area_ha * 10_000:,.0f} square metres), covering about "
+                        f"{display_percent(cov_pct)}% of this image."
+                    )
+                else:
+                    lines.append(
+                        f"- The single-image candidate covers {pixel_count:,} of {total_pixels:,} pixels "
+                        f"({display_percent(cov_pct)}% of the image). A ground-area estimate is unavailable "
+                        "because the file has no usable map scale."
+                    )
         elif is_cdvqa:
             lines.append(
                 f"- Image one: about {display_area_measure(t1)} "
@@ -1378,7 +1388,14 @@ class AgenticControllerDecoder:
                     f"({display_percent(change_percentage)}% of the shared image). {area_note}"
                 )
         elif pixel_count > 0:
-            if is_rgb_only or rejected:
+            if not has_ground_scale:
+                lines.append(
+                    f"- The candidate covers {pixel_count:,} of {total_pixels:,} pixels "
+                    f"({display_percent(cov_pct)}% of the image). A ground-area estimate is unavailable "
+                    "because the file has no usable map scale. This is not a confirmed "
+                    f"{target_title.lower()}-area measurement."
+                )
+            elif is_rgb_only or rejected:
                 lines.append(
                     f"- The color-rule candidate covers about {display_area(area_ha)} hectares "
                     f"({display_area(area_ha * 10_000)} square metres), or {display_percent(cov_pct)}% "

@@ -232,9 +232,11 @@ class SatQueryEngine:
         }
 
     ANTI_HALLUCINATION_SYSTEM_PROMPT: str = (
-        "You are a cautious visual observer. Describe only what is directly visible in the supplied "
-        "RGB image. Do not infer land-cover classes, objects, locations, causes, dates, or measurements. "
-        "If the image is too coarse, synthetic-looking, or ambiguous to identify, say so."
+        "You are a careful visual observer explaining satellite imagery to a non-specialist. Describe "
+        "visible colors, shapes, textures, and spatial patterns in the supplied image. Name a feature "
+        "only when its appearance is clear; do not infer land-cover classes from color alone, or invent "
+        "locations, causes, dates, or measurements. If a feature is unclear, describe its visible "
+        "appearance instead of replacing the description with a generic disclaimer."
     )
 
     @staticmethod
@@ -485,12 +487,12 @@ class SatQueryEngine:
     ) -> str:
         """Send one or more RGB previews and a visual-only prompt to local Ollama."""
         encoded_images = []
-        max_dim = 384 if len(images) == 1 else 256
+        max_dim = 512 if len(images) == 1 else 384
         for image in images:
             compact = image.convert("RGB")
             compact.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
             image_buffer = BytesIO()
-            compact.save(image_buffer, format="JPEG", quality=85)
+            compact.save(image_buffer, format="JPEG", quality=90)
             encoded_images.append(base64.b64encode(image_buffer.getvalue()).decode("ascii"))
         payload = {
             "model": self.OLLAMA_MODEL,
@@ -977,14 +979,17 @@ class SatQueryEngine:
 
     @staticmethod
     def _build_visual_caption_prompt() -> str:
-        """Ask the image model for a visual-only caption, not report measurements."""
+        """Ask for specific visual observations without unsupported land-cover claims."""
         return (
-            "Describe only the image that you can directly see. Write two or three short sentences "
-            "in plain English about its main colors, shapes, textures, and how they are arranged. "
-            "Do not identify crops, water, buildings, roads, forests, or other land-cover classes; "
-            "do not infer what caused a pattern. Do not give numbers, measurements, percentages, "
-            "coordinates, confidence, or physics claims. If the image is flat, synthetic-looking, "
-            "too coarse, or ambiguous, say that instead of guessing. Return only the visual description."
+            "Describe this satellite image for someone who has not seen it. In three or four short "
+            "sentences, say what stands out: the overall visual pattern, dominant colors and textures, "
+            "the shapes or boundaries you can see, and where the main patterns appear in the frame. "
+            "Be specific to this image; avoid generic filler. Name a feature only when it is visually "
+            "clear. Do not infer land-cover types from color alone or guess what caused a pattern. "
+            "If the image looks like a grid, mosaic, false-color rendering, or synthetic pattern, describe "
+            "that appearance directly. If details are unclear, say what is still visible rather than "
+            "giving only a disclaimer. Do not include numbers, measurements, percentages, coordinates, "
+            "dates, confidence, or technical acronyms. Return only the visual description."
         )
 
     @staticmethod
@@ -1004,25 +1009,23 @@ class SatQueryEngine:
         task_type: TaskType,
         sensor_info: str = "",
     ) -> str:
-        """Ask Mistral Vision / Qwen-VL to explain what is actually visible in plain everyday words."""
+        """Ask the vision model for concrete, cautious observations of the supplied imagery."""
         if task_type == TaskType.CROSS_MODAL_FUSION:
-            sensor_hint = (
-                "Image one shows the optical view and the second image shows the radar (SAR) view of the area. "
+            return (
+                "Describe each supplied image separately, using concrete visible colors, shapes, textures, "
+                "and spatial patterns. If a pattern appears in both, say so without assuming the images "
+                "show the same place. Treat optical color and radar brightness as visual appearance, not "
+                "proof of a land-cover type. Be specific to these images and avoid generic filler. Do not "
+                "guess causes, dates, or measurements. Use three or four short sentences, no digits or "
+                "technical acronyms, and return only the description."
             )
-        elif task_type == TaskType.SINGLE_IMAGE_SAR or "SAR" in str(sensor_info).upper():
+        sensor_hint = ""
+        if task_type == TaskType.SINGLE_IMAGE_SAR or "SAR" in str(sensor_info).upper():
             sensor_hint = (
-                "This is a radar (SAR) satellite image where very dark smooth zones often correspond to calm water or flat ground, "
-                "bright clustered reflections often indicate buildings or human settlements, and textured grey patches often indicate vegetation or fields. "
+                "This is a radar image. Describe its visible brightness and texture patterns without "
+                "assuming they prove a particular surface type. "
             )
-        else:
-            sensor_hint = ""
-        return (
-            f"{sensor_hint}"
-            "Explain in two or three concise sentences (under 380 characters) in simple everyday English what is actually visible in this satellite image — "
-            "mentioning features such as green vegetation or crops, trees or wooded areas, water bodies like rivers or lakes, human settlements, buildings, roads, or open bare fields — "
-            "and roughly where they appear (center, upper left, lower right, etc.). "
-            "Do not include any digits, numbers, percentages, coordinates, dates, or acronyms like NDVI, NDWI, or SAR in your answer."
-        )
+        return sensor_hint + SatQueryEngine._build_visual_caption_prompt()
 
     @staticmethod
     def _band_aliases_for_raster(raster: GeoTIFFData) -> List[str]:
